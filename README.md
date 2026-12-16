@@ -2,7 +2,32 @@
   <img src="assets/logo.png" alt="HL-MirrorDeck Logo" width="200" />
 </p>
 
-# HL-MirrorDeck
+<h1 align="center">HL-MirrorDeck</h1>
+
+<p align="center">
+  <a href="https://github.com/hansrajlabsofficial/HL-MirrorDeck/releases/latest">
+    <img src="https://img.shields.io/badge/DOWNLOAD-INSTALLER-F4C430?style=for-the-badge&labelColor=1C1F26" alt="Download Installer" />
+  </a>
+  <a href="https://github.com/hansrajlabsofficial/HL-MirrorDeck/releases/latest">
+    <img src="https://img.shields.io/badge/DOWNLOAD-PORTABLE-F4C430?style=for-the-badge&labelColor=1C1F26" alt="Download Portable" />
+  </a>
+  <br />
+  <img src="https://img.shields.io/badge/WINDOWS-DESKTOP-F4C430?style=for-the-badge&labelColor=1C1F26" alt="Windows Desktop" />
+  <img src="https://img.shields.io/badge/RUST-NATIVE-F4C430?style=for-the-badge&labelColor=1C1F26" alt="Built with Rust" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/LICENSE-GPLV3-F4C430?style=for-the-badge&labelColor=1C1F26" alt="License GPLv3" />
+  </a>
+  <br />
+  <a href="https://github.com/hansrajlabsofficial/HL-MirrorDeck">
+    <img src="https://img.shields.io/badge/SOURCE-GITHUB-F4C430?style=for-the-badge&logo=github&logoColor=white&labelColor=1C1F26" alt="Source GitHub" />
+  </a>
+  <a href="https://github.com/Genymobile/scrcpy">
+    <img src="https://img.shields.io/badge/POWERED%20BY-SCRCPY-F4C430?style=for-the-badge&labelColor=1C1F26" alt="Powered by Scrcpy" />
+  </a>
+  <a href="https://discord.gg/NVFeE5ygF2">
+    <img src="https://img.shields.io/badge/DISCORD-COMMUNITY-F4C430?style=for-the-badge&logo=discord&logoColor=white&labelColor=1C1F26" alt="Discord Community" />
+  </a>
+</p>
 
 Community & Support Discord: https://discord.gg/NVFeE5ygF2
 
