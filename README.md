@@ -1,2 +1,71 @@
 # HL-MirrorDeck
-https://discord.gg/NVFeE5ygF2
+
+Community & Support Discord: https://discord.gg/NVFeE5ygF2
+
+**HL-MirrorDeck** is a high-performance, memory-safe native Rust desktop application for controlling **Scrcpy** and **ADB** binaries with low-latency Android screen mirroring, audio forwarding, and camera streaming over **USB** and **local Wi-Fi** — completely **without requiring an internet connection**.
+
+## Features
+
+- **Low-Latency Screen Mirroring (USB & Wi-Fi)**: Configurable H.264 / H.265 / AV1 codec, bitrate, FPS cap, resolution scaling, display buffer, stay-awake, screen-off mirroring, always-on-top, borderless/fullscreen, and USB OTG HID mode.
+- **Audio Forwarding**: Dedicated audio-only streaming (`--no-video`) or synchronized audio with `output`, `playback` (Android 13+), and `mic` sources via Opus, AAC, FLAC, or RAW PCM.
+- **Camera Streaming**: Stream rear, front, or external Android cameras (`--video-source=camera`) with configurable resolution, FPS, high-speed mode, and optional audio feed.
+- **1-Click USB -> Wi-Fi & QR Code Wireless Pairing**:
+  - Scan-to-pair QR code (`WIFI:T:ADB;S:...;P:...;;`) paired with local LAN **mDNS** (`_adb-tls-pairing._tcp.local.` & `_adb-tls-connect._tcp.local.`) for zero-internet wireless debugging pairing.
+  - 1-click USB-to-Wi-Fi transition (`adb tcpip 5555` + auto IP detection) and manual pair-code/IP fallback.
+- **Built-in Runtime Manager**:
+  - Auto-checks official `Genymobile/scrcpy` releases (which bundle `scrcpy.exe`, `scrcpy-server`, and `adb.exe`), supports 1-click install/update or auto-install, and supports offline `.zip` runtime import.
+- **Gaming Keyboard & Mouse Mapper**:
+  - Interactive visual touch-layout canvas with draggable WASD virtual joystick, Mouse Free-Look camera anchor, and customizable tap/hold key & mouse bindings (`F8` global Arm/Disarm hotkey).
+  - **Cursor Grab & Lock (`Ctrl` toggle)**: Confines the OS cursor inside the active window (`ClipCursor`) and ignores mouse movements while active so physical mouse motion cannot conflict with WASD virtual joystick inputs (auto-releases on `Alt+Tab` or disarm).
+  - Supports **Scrcpy Window Injection** (ultra-low latency) and **Persistent ADB Shell** (`input motionevent`).
+- **Persistent System Tray Operation**:
+  - Minimizes/closes cleanly to the Windows system tray while keeping ADB device monitoring, active Scrcpy streams, and Discord alerts active.
+- **Automated Discord Support & Telemetry**:
+  - Built-in feedback form (User Name, auto-detected Device Model, Category, Issue Details, optional diagnostics) dispatched to Discord via webhook.
+  - Automatic real-time Discord notifications on device connection and disconnection (even while minimized in the tray).
+- **Straightforward Uninstall**:
+  - Built-in **Uninstall HL-MirrorDeck** dialog (accessible from **Settings & Uninstall** or via Windows Installed Apps using `--uninstall`) plus standalone [install.ps1](scripts/install.ps1) and [uninstall.ps1](scripts/uninstall.ps1).
+
+## Building from Source (Windows)
+
+```powershell
+cargo build --release
+```
+
+The compiled native binary will be at `target/release/hl-mirrordeck.exe`.
+
+### Pre-Configuring Discord Webhooks
+
+You can bake pre-configured Discord webhooks into release builds at compile time without committing secrets:
+
+```powershell
+$env:HL_DISCORD_FEEDBACK_WEBHOOK = "https://discord.com/api/webhooks/..."
+$env:HL_DISCORD_ALERTS_WEBHOOK   = "https://discord.com/api/webhooks/..."
+cargo build --release
+```
+
+Alternatively, place a `webhooks.json` file alongside `HL-MirrorDeck.exe`:
+
+```json
+{
+  "feedback_webhook": "https://discord.com/api/webhooks/...",
+  "alerts_webhook": "https://discord.com/api/webhooks/..."
+}
+```
+
+Or configure/override webhooks directly in **Settings & Uninstall** inside the app.
+
+## Installing & Uninstalling
+
+- **Install into Windows Start Menu & Installed Apps**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+  ```
+- **Uninstall**:
+  - Open **Settings & Uninstall** inside HL-MirrorDeck and click **Uninstall HL-MirrorDeck...**, OR
+  - Uninstall from **Windows Settings -> Installed Apps**, OR
+  - Run `powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1`.
+
+## License
+
+Licensed under the GNU General Public License v3.0 ([LICENSE](LICENSE)).
