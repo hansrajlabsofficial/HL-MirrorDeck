@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="HL-MirrorDeck Logo" width="200" />
+</p>
+
 # HL-MirrorDeck
 
 Community & Support Discord: https://discord.gg/NVFeE5ygF2
