@@ -5,11 +5,14 @@ mod app;
 mod config;
 mod discord;
 mod keymapper;
+mod overlay;
 mod qr_pair;
 mod runtime;
 mod scrcpy;
 mod tray;
 mod uninstaller;
+mod updater;
+mod xtmapper;
 
 use app::MirrorDeckApp;
 use egui::IconData;

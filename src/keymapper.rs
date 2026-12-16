@@ -1,14 +1,16 @@
 use crate::config::AppPaths;
 use crate::runtime::hidden_command;
+use crate::xtmapper::{
+    AimInput, AndroidInputEvent, DiscreteBindingInput, DpadInput, SwipeBinding, XtMapperCore,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum InjectionBackend {
@@ -36,6 +38,7 @@ pub struct WasdConfig {
     pub key_down: String,
     pub key_left: String,
     pub key_right: String,
+    pub walk_modifier_key: String,
 }
 
 impl Default for WasdConfig {
@@ -49,6 +52,7 @@ impl Default for WasdConfig {
             key_down: "S".to_string(),
             key_left: "A".to_string(),
             key_right: "D".to_string(),
+            walk_modifier_key: "Shift".to_string(),
         }
     }
 }
@@ -61,6 +65,7 @@ pub struct AimLookConfig {
     pub anchor_y: f32,
     pub toggle_key: String,
     pub sensitivity: f32,
+    pub pan_radius_limit: f32,
     pub fire_on_left_click: bool,
     pub fire_x: f32,
     pub fire_y: f32,
@@ -77,6 +82,7 @@ impl Default for AimLookConfig {
             anchor_y: 0.50,
             toggle_key: "Tab".to_string(),
             sensitivity: 1.2,
+            pan_radius_limit: 0.28,
             fire_on_left_click: true,
             fire_x: 0.85,
             fire_y: 0.72,
@@ -102,6 +108,7 @@ pub struct KeyBinding {
 pub struct CursorGrabConfig {
     pub enabled: bool,
     pub toggle_key: String,
+    pub hide_cursor: bool,
     pub ignore_mouse_movement: bool,
     pub confine_padding_px: i32,
 }
@@ -111,6 +118,7 @@ impl Default for CursorGrabConfig {
         Self {
             enabled: true,
             toggle_key: "Ctrl".to_string(),
+            hide_cursor: true,
             ignore_mouse_movement: true,
             confine_padding_px: 4,
         }
@@ -126,6 +134,7 @@ pub struct KeymapProfile {
     pub aim_look: AimLookConfig,
     pub cursor_grab: CursorGrabConfig,
     pub bindings: Vec<KeyBinding>,
+    pub swipes: Vec<SwipeBinding>,
 }
 
 impl Default for KeymapProfile {
@@ -154,6 +163,16 @@ impl KeymapProfile {
                 KeyBinding { id: 9, label: "Peek L".into(), key: "Q".into(), x: 0.14, y: 0.40, hold_mode: false },
                 KeyBinding { id: 10, label: "Peek R".into(), key: "E".into(), x: 0.22, y: 0.40, hold_mode: false },
             ],
+            swipes: vec![SwipeBinding {
+                id: 1,
+                label: "Loot Scroll".into(),
+                key: "V".into(),
+                start_x: 0.66,
+                start_y: 0.68,
+                end_x: 0.66,
+                end_y: 0.34,
+                duration_ms: 140,
+            }],
         }
     }
 
@@ -181,6 +200,7 @@ impl KeymapProfile {
                 KeyBinding { id: 5, label: "Spell".into(), key: "F".into(), x: 0.69, y: 0.87, hold_mode: false },
                 KeyBinding { id: 6, label: "Recall".into(), key: "B".into(), x: 0.58, y: 0.89, hold_mode: false },
             ],
+            swipes: Vec::new(),
         }
     }
 
@@ -195,6 +215,7 @@ impl KeymapProfile {
             },
             cursor_grab: CursorGrabConfig::default(),
             bindings: Vec::new(),
+            swipes: Vec::new(),
         }
     }
 }
@@ -229,8 +250,10 @@ pub struct KeymapperRuntimeState {
     pub scrcpy_focused: bool,
     pub backend: Option<InjectionBackend>,
     pub last_action: String,
+    pub last_android_event: String,
     pub events_dispatched: u64,
     pub pressed_keys: Vec<String>,
+    pub active_pointers: Vec<(u8, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,7 +290,8 @@ impl KeymapperEngine {
     pub fn start() -> Self {
         let shared = Arc::new(Mutex::new(KeymapperSharedConfig::default()));
         let state = Arc::new(Mutex::new(KeymapperRuntimeState {
-            last_action: "Disarmed (Press F8 or toggle Arm to activate)".to_string(),
+            last_action: "XtMapper Ready (Press F8 or toggle Arm to activate)".to_string(),
+            last_android_event: "Idle".to_string(),
             ..Default::default()
         }));
         let cursor_grab_requested = Arc::new(AtomicBool::new(false));
@@ -277,9 +301,12 @@ impl KeymapperEngine {
         let s_state = state.clone();
         let s_grab = cursor_grab_requested.clone();
         let s_stop = stop_flag.clone();
-        std::thread::spawn(move || {
-            run_keymapper_loop(s_cfg, s_state, s_grab, s_stop);
-        });
+        std::thread::Builder::new()
+            .name("hl-xtmapper-loop".to_string())
+            .spawn(move || {
+                run_keymapper_loop(s_cfg, s_state, s_grab, s_stop);
+            })
+            .ok();
 
         Self {
             shared,
@@ -491,17 +518,96 @@ fn find_active_window_rect() -> Option<(bool, (i32, i32, i32, i32))> {
 }
 
 #[cfg(windows)]
-struct CursorClipGuard {
-    active: bool,
+struct CursorLockGuard {
+    clip_active: bool,
     last_bounds: Option<(i32, i32, i32, i32)>,
+    hidden: bool,
+    blank_cursor: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
 }
 
 #[cfg(windows)]
-impl CursorClipGuard {
+impl CursorLockGuard {
     fn new() -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateCursor, GetSystemMetrics, SM_CXCURSOR, SM_CYCURSOR,
+        };
+
+        // Ensure default system cursors are restored if a previous instance terminated unexpectedly.
+        Self::restore_system_cursors();
+
+        let blank_cursor = unsafe {
+            let cx = GetSystemMetrics(SM_CXCURSOR).max(32);
+            let cy = GetSystemMetrics(SM_CYCURSOR).max(32);
+            let byte_len = (((cx + 7) / 8) * cy) as usize;
+            let and_plane = vec![0xFFu8; byte_len];
+            let xor_plane = vec![0x00u8; byte_len];
+            CreateCursor(
+                std::ptr::null_mut(),
+                0,
+                0,
+                cx,
+                cy,
+                and_plane.as_ptr() as *const core::ffi::c_void,
+                xor_plane.as_ptr() as *const core::ffi::c_void,
+            )
+        };
+
         Self {
-            active: false,
+            clip_active: false,
             last_bounds: None,
+            hidden: false,
+            blank_cursor,
+        }
+    }
+
+    fn restore_system_cursors() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_SETCURSORS};
+        unsafe {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
+        }
+    }
+
+    fn set_hidden(&mut self, hide: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CopyIcon, SetSystemCursor, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO,
+            OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP,
+            OCR_WAIT,
+        };
+
+        if hide == self.hidden {
+            return;
+        }
+
+        if hide {
+            if !self.blank_cursor.is_null() {
+                const CURSOR_IDS: &[u32] = &[
+                    OCR_NORMAL,
+                    OCR_IBEAM,
+                    OCR_WAIT,
+                    OCR_CROSS,
+                    OCR_UP,
+                    OCR_SIZENWSE,
+                    OCR_SIZENESW,
+                    OCR_SIZEWE,
+                    OCR_SIZENS,
+                    OCR_SIZEALL,
+                    OCR_NO,
+                    OCR_HAND,
+                    OCR_APPSTARTING,
+                ];
+                unsafe {
+                    for &cid in CURSOR_IDS {
+                        let copy = CopyIcon(self.blank_cursor);
+                        if !copy.is_null() {
+                            SetSystemCursor(copy, cid);
+                        }
+                    }
+                }
+                self.hidden = true;
+            }
+        } else {
+            Self::restore_system_cursors();
+            self.hidden = false;
         }
     }
 
@@ -521,27 +627,37 @@ impl CursorClipGuard {
                     unsafe {
                         ClipCursor(&r);
                     }
-                    self.active = true;
+                    self.clip_active = true;
                     self.last_bounds = Some((left, top, right, bottom));
                 }
             }
             None => {
-                if self.active || self.last_bounds.is_some() {
+                if self.clip_active || self.last_bounds.is_some() {
                     unsafe {
                         ClipCursor(std::ptr::null());
                     }
-                    self.active = false;
+                    self.clip_active = false;
                     self.last_bounds = None;
                 }
             }
         }
     }
+
+    fn apply(&mut self, bounds: Option<(i32, i32, i32, i32)>, hide_cursor: bool) {
+        self.set_clip(bounds);
+        self.set_hidden(hide_cursor);
+    }
 }
 
 #[cfg(windows)]
-impl Drop for CursorClipGuard {
+impl Drop for CursorLockGuard {
     fn drop(&mut self) {
-        self.set_clip(None);
+        self.apply(None, false);
+        if !self.blank_cursor.is_null() {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyCursor(self.blank_cursor);
+            }
+        }
     }
 }
 
@@ -601,23 +717,20 @@ fn run_keymapper_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_F8,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_F8, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
+    let mut xtmapper = XtMapperCore::new();
     let mut prev_f8 = false;
     let mut prev_toggle_aim = false;
     let mut prev_toggle_grab = false;
     let mut aim_locked = false;
-    let mut prev_down: HashSet<String> = HashSet::new();
-    let mut wasd_active = false;
-    let mut last_wasd_pos: Option<(i32, i32)> = None;
-    let mut aim_drag_pos: Option<(i32, i32)> = None;
     let mut last_cursor: Option<(i32, i32)> = None;
     let mut adb_pipe: Option<PersistentAdbPipe> = None;
-    let mut active_holds: HashMap<u64, (i32, i32)> = HashMap::new();
-    let mut last_adb_wasd_tick = Instant::now();
-    let mut clip_guard = CursorClipGuard::new();
+    let mut active_scrcpy_pointer: Option<u8> = None;
+    let mut last_wasd_screen_pos: Option<(i32, i32)> = None;
+    let mut cursor_guard = CursorLockGuard::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
         let cfg = match shared.lock() {
@@ -634,17 +747,21 @@ fn run_keymapper_loop(
             }
             if !new_armed {
                 aim_locked = false;
-                wasd_active = false;
+                last_cursor = None;
+                active_scrcpy_pointer = None;
+                last_wasd_screen_pos = None;
                 cursor_grab_requested.store(false, Ordering::Relaxed);
-                clip_guard.set_clip(None);
+                cursor_guard.apply(None, false);
+                let _ = xtmapper.reset();
             }
             if let Ok(mut st) = state.lock() {
                 st.armed = new_armed;
                 st.cursor_grabbed = false;
+                st.active_pointers.clear();
                 st.last_action = if new_armed {
-                    "Keymapper ARMED via F8".to_string()
+                    "XtMapper ARMED via F8".to_string()
                 } else {
-                    "Keymapper DISARMED via F8".to_string()
+                    "XtMapper DISARMED via F8".to_string()
                 };
             }
         }
@@ -658,22 +775,24 @@ fn run_keymapper_loop(
 
         if !cfg.armed {
             adb_pipe = None;
-            prev_down.clear();
-            active_holds.clear();
+            active_scrcpy_pointer = None;
+            last_wasd_screen_pos = None;
             cursor_grab_requested.store(false, Ordering::Relaxed);
-            clip_guard.set_clip(None);
+            cursor_guard.apply(None, false);
+            let _ = xtmapper.reset();
             if let Ok(mut st) = state.lock() {
                 st.armed = false;
                 st.cursor_grabbed = false;
                 st.scrcpy_focused = scrcpy_rect.is_some();
                 st.backend = Some(cfg.backend);
                 st.aim_locked = false;
+                st.active_pointers.clear();
             }
             std::thread::sleep(Duration::from_millis(25));
             continue;
         }
 
-        // Check Cursor Grab & Lock toggle key (e.g., Ctrl)
+        // Cursor Grab & Lock toggle key (default: Ctrl)
         if cfg.profile.cursor_grab.enabled {
             if let Some(vk) = key_name_to_vk(&cfg.profile.cursor_grab.toggle_key) {
                 let down = is_vk_down(vk);
@@ -682,78 +801,52 @@ fn run_keymapper_loop(
                     cursor_grab_requested.store(next_grab, Ordering::Relaxed);
                     if next_grab {
                         aim_locked = false;
-                        aim_drag_pos = None;
                         last_cursor = None;
                     } else {
-                        clip_guard.set_clip(None);
+                        cursor_guard.apply(None, false);
                     }
                     if let Ok(mut st) = state.lock() {
                         st.cursor_grabbed = next_grab;
                         st.aim_locked = aim_locked;
                         st.last_action = if next_grab {
                             format!(
-                                "Cursor GRABBED & Locked ({})",
+                                "Cursor HIDDEN & Locked ({})",
                                 cfg.profile.cursor_grab.toggle_key
                             )
                         } else {
-                            "Cursor UNLOCKED".to_string()
+                            "Cursor UNLOCKED & Visible".to_string()
                         };
                     }
                 }
                 prev_toggle_grab = down;
             }
         } else if cursor_grab_requested.swap(false, Ordering::Relaxed) {
-            clip_guard.set_clip(None);
+            cursor_guard.apply(None, false);
         }
 
-        // Auto-release cursor grab if target window loses focus (e.g., Alt+Tab)
+        // Auto-release cursor grab & restore cursor visibility if target window loses focus
         let mut cursor_grabbed =
             cfg.profile.cursor_grab.enabled && cursor_grab_requested.load(Ordering::Relaxed);
         if cursor_grabbed && target_window_rect.is_none() {
             cursor_grabbed = false;
             cursor_grab_requested.store(false, Ordering::Relaxed);
-            clip_guard.set_clip(None);
+            cursor_guard.apply(None, false);
             if let Ok(mut st) = state.lock() {
-                st.last_action = "Cursor unlocked (window focus lost)".to_string();
+                st.last_action = "Cursor unlocked & restored (window focus lost)".to_string();
             }
         }
 
-        if let Ok(mut st) = state.lock() {
-            st.armed = cfg.armed;
-            st.scrcpy_focused = scrcpy_rect.is_some();
-            st.backend = Some(cfg.backend);
-            st.aim_locked = aim_locked;
-            st.cursor_grabbed = cursor_grabbed;
-        }
-
-        // Confine cursor inside active window (or pin to WASD touch point to ignore mouse motion)
-        if cursor_grabbed {
-            if let Some(rect) = target_window_rect {
-                if cfg.profile.cursor_grab.ignore_mouse_movement
-                    && cfg.backend == InjectionBackend::ScrcpyWindow
-                    && wasd_active
-                {
-                    if let Some((sx, sy)) = last_wasd_pos {
-                        clip_guard.set_clip(Some((sx, sy, sx + 1, sy + 1)));
-                    }
-                } else {
-                    let bounds = compute_clip_bounds(rect, cfg.profile.cursor_grab.confine_padding_px);
-                    clip_guard.set_clip(Some(bounds));
-                }
-            }
-        } else {
-            clip_guard.set_clip(None);
-        }
-
-        // Check Aim-Lock toggle key (disabled while Cursor Grab is ignoring mouse movement)
+        // Aim-Look toggle key (suppressed if Cursor Grab ignores mouse movement)
         if cfg.profile.aim_look.enabled
             && !(cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement)
         {
             if let Some(vk) = key_name_to_vk(&cfg.profile.aim_look.toggle_key) {
                 let down = is_vk_down(vk);
-                if down && !prev_toggle_aim && (scrcpy_rect.is_some() || cfg.backend == InjectionBackend::PersistentAdb) {
+                if down
+                    && !prev_toggle_aim
+                    && (scrcpy_rect.is_some() || cfg.backend == InjectionBackend::PersistentAdb)
+                {
                     aim_locked = !aim_locked;
-                    aim_drag_pos = None;
                     last_cursor = None;
                     if let Ok(mut st) = state.lock() {
                         st.aim_locked = aim_locked;
@@ -768,114 +861,221 @@ fn run_keymapper_loop(
             }
         }
 
-        // Only inject in ScrcpyWindow mode when Scrcpy window is focused
+        // If ScrcpyWindow backend is active and Scrcpy window isn't focused, reset pointers safely
+        if cfg.backend == InjectionBackend::ScrcpyWindow && scrcpy_rect.is_none() {
+            adb_pipe = None;
+            let _ = xtmapper.reset();
+            active_scrcpy_pointer = None;
+            last_wasd_screen_pos = None;
+            if let Ok(mut st) = state.lock() {
+                st.armed = cfg.armed;
+                st.scrcpy_focused = false;
+                st.cursor_grabbed = cursor_grabbed;
+                st.aim_locked = aim_locked;
+                st.active_pointers.clear();
+            }
+            if cursor_grabbed {
+                if let Some(rect) = target_window_rect {
+                    let bounds = compute_clip_bounds(rect, cfg.profile.cursor_grab.confine_padding_px);
+                    cursor_guard.apply(Some(bounds), true);
+                }
+            } else {
+                cursor_guard.apply(None, false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        // Build PC Peripheral Snapshot -> XtMapperCore
+        let mut pressed_now = Vec::new();
+        let up = key_name_to_vk(&cfg.profile.wasd.key_up).map(is_vk_down).unwrap_or(false);
+        let dn = key_name_to_vk(&cfg.profile.wasd.key_down).map(is_vk_down).unwrap_or(false);
+        let lf = key_name_to_vk(&cfg.profile.wasd.key_left).map(is_vk_down).unwrap_or(false);
+        let rt = key_name_to_vk(&cfg.profile.wasd.key_right).map(is_vk_down).unwrap_or(false);
+        let walk_mod = key_name_to_vk(&cfg.profile.wasd.walk_modifier_key)
+            .map(is_vk_down)
+            .unwrap_or(false);
+        if up { pressed_now.push(cfg.profile.wasd.key_up.clone()); }
+        if dn { pressed_now.push(cfg.profile.wasd.key_down.clone()); }
+        if lf { pressed_now.push(cfg.profile.wasd.key_left.clone()); }
+        if rt { pressed_now.push(cfg.profile.wasd.key_right.clone()); }
+
+        let dpad = DpadInput {
+            enabled: cfg.profile.wasd.enabled,
+            center_x: cfg.profile.wasd.center_x,
+            center_y: cfg.profile.wasd.center_y,
+            radius: cfg.profile.wasd.radius,
+            up,
+            down: dn,
+            left: lf,
+            right: rt,
+            walk_modifier: walk_mod,
+        };
+
+        let bindings: Vec<DiscreteBindingInput> = cfg
+            .profile
+            .bindings
+            .iter()
+            .map(|b| {
+                let is_down = key_name_to_vk(&b.key).map(is_vk_down).unwrap_or(false);
+                if is_down {
+                    pressed_now.push(b.key.clone());
+                }
+                DiscreteBindingInput {
+                    id: b.id,
+                    x: b.x,
+                    y: b.y,
+                    hold_mode: b.hold_mode,
+                    pressed: is_down,
+                }
+            })
+            .collect();
+
+        let swipes: Vec<(SwipeBinding, bool)> = cfg
+            .profile
+            .swipes
+            .iter()
+            .map(|sw| {
+                let is_down = key_name_to_vk(&sw.key).map(is_vk_down).unwrap_or(false);
+                if is_down {
+                    pressed_now.push(sw.key.clone());
+                }
+                (sw.clone(), is_down)
+            })
+            .collect();
+
+        let ignore_mouse = cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement;
+        let (delta_x, delta_y) = if aim_locked && !ignore_mouse {
+            let cur = get_cursor_pos();
+            let (norm_w, norm_h) = scrcpy_rect
+                .map(|(_, _, w, h)| (w.max(1) as f32, h.max(1) as f32))
+                .unwrap_or((1920.0, 1080.0));
+            let res = if let Some((lx, ly)) = last_cursor {
+                ((cur.0 - lx) as f32 / norm_w, (cur.1 - ly) as f32 / norm_h)
+            } else {
+                (0.0, 0.0)
+            };
+            last_cursor = Some(cur);
+            res
+        } else {
+            last_cursor = None;
+            (0.0, 0.0)
+        };
+
+        let aim = AimInput {
+            enabled: cfg.profile.aim_look.enabled && !ignore_mouse,
+            locked: aim_locked && !ignore_mouse,
+            anchor_x: cfg.profile.aim_look.anchor_x,
+            anchor_y: cfg.profile.aim_look.anchor_y,
+            sensitivity: cfg.profile.aim_look.sensitivity,
+            delta_x,
+            delta_y,
+            pan_radius_limit: cfg.profile.aim_look.pan_radius_limit,
+        };
+
+        let ads_pressed = aim_locked
+            && !ignore_mouse
+            && cfg.profile.aim_look.ads_on_right_click
+            && is_vk_down(VK_RBUTTON as i32);
+
+        // Translate PC inputs -> ordered AndroidInputEvent stream via XtMapperCore
+        let android_events = xtmapper.step(
+            &dpad,
+            &aim,
+            false,
+            (cfg.profile.aim_look.fire_x, cfg.profile.aim_look.fire_y),
+            ads_pressed,
+            (cfg.profile.aim_look.ads_x, cfg.profile.aim_look.ads_y),
+            &bindings,
+            &swipes,
+            0,
+            (0.5, 0.5),
+        );
+
+        let (rw, rh) = if cfg.profile.landscape {
+            (
+                cfg.device_resolution.0.max(cfg.device_resolution.1),
+                cfg.device_resolution.0.min(cfg.device_resolution.1),
+            )
+        } else {
+            (
+                cfg.device_resolution.0.min(cfg.device_resolution.1),
+                cfg.device_resolution.0.max(cfg.device_resolution.1),
+            )
+        };
+
+        let mut last_event_str: Option<String> = None;
+
         if cfg.backend == InjectionBackend::ScrcpyWindow {
             adb_pipe = None;
-            let Some((wx, wy, ww, wh)) = scrcpy_rect else {
-                prev_down.clear();
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            };
-
+            let (wx, wy, ww, wh) = scrcpy_rect.unwrap();
             let to_screen = |nx: f32, ny: f32| -> (i32, i32) {
-                let px = wx + (nx.clamp(0.02, 0.98) * ww as f32) as i32;
-                let py = wy + (ny.clamp(0.02, 0.98) * wh as f32) as i32;
-                (px, py)
+                (
+                    wx + (nx.clamp(0.02, 0.98) * ww as f32) as i32,
+                    wy + (ny.clamp(0.02, 0.98) * wh as f32) as i32,
+                )
             };
 
-            let mut pressed_now = Vec::new();
-            let mut dispatched_label: Option<String> = None;
-
-            // 1. Tap / Action key bindings
-            for b in &cfg.profile.bindings {
-                if let Some(vk) = key_name_to_vk(&b.key) {
-                    let is_down = is_vk_down(vk);
-                    let id_key = format!("bind_{}", b.id);
-                    if is_down {
-                        pressed_now.push(b.key.clone());
-                    }
-                    let was_down = prev_down.contains(&id_key);
-                    if is_down && !was_down {
-                        prev_down.insert(id_key);
-                        let (sx, sy) = to_screen(b.x, b.y);
-                        let saved = get_cursor_pos();
-                        if cursor_grabbed {
-                            clip_guard.set_clip(None);
+            let dpad_id = xtmapper.pool.get_id(&crate::xtmapper::PointerTag::Dpad);
+            for ev in &android_events {
+                last_event_str = Some(ev.format_for_hud(rw, rh));
+                match *ev {
+                    AndroidInputEvent::TouchDown { pointer_id, x, y } => {
+                        let (sx, sy) = to_screen(x, y);
+                        // Release any prior single-cursor hold cleanly if a higher-priority slot claims it
+                        if let Some(prev_id) = active_scrcpy_pointer {
+                            if prev_id != pointer_id {
+                                send_mouse_event(sx, sy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
+                            }
+                        }
+                        if cursor_grabbed && ignore_mouse && Some(pointer_id) == dpad_id {
+                            cursor_guard.apply(
+                                Some((sx, sy, sx + 1, sy + 1)),
+                                true,
+                            );
+                            unsafe {
+                                SetCursorPos(sx, sy);
+                            }
+                            last_wasd_screen_pos = Some((sx, sy));
                         }
                         send_mouse_event(sx, sy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN);
-                        if !b.hold_mode {
-                            std::thread::sleep(Duration::from_millis(12));
-                            send_mouse_event(sx, sy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
-                            send_mouse_event(saved.0, saved.1, MOUSEEVENTF_MOVE);
-                        } else {
-                            active_holds.insert(b.id, (sx, sy));
+                        active_scrcpy_pointer = Some(pointer_id);
+                    }
+                    AndroidInputEvent::TouchMove { pointer_id, x, y } => {
+                        if active_scrcpy_pointer == Some(pointer_id) || active_scrcpy_pointer.is_none() {
+                            let (sx, sy) = to_screen(x, y);
+                            if cursor_grabbed && ignore_mouse && Some(pointer_id) == dpad_id {
+                                cursor_guard.apply(
+                                    Some((sx, sy, sx + 1, sy + 1)),
+                                    true,
+                                );
+                                unsafe {
+                                    SetCursorPos(sx, sy);
+                                }
+                                last_wasd_screen_pos = Some((sx, sy));
+                            }
+                            send_mouse_event(sx, sy, MOUSEEVENTF_MOVE);
+                            active_scrcpy_pointer = Some(pointer_id);
                         }
-                        if cursor_grabbed {
-                            let bounds = compute_clip_bounds((wx, wy, ww, wh), cfg.profile.cursor_grab.confine_padding_px);
-                            clip_guard.set_clip(Some(bounds));
-                        }
-                        dispatched_label = Some(format!("{} ({}) @ ({:.2}, {:.2})", b.label, b.key, b.x, b.y));
-                    } else if !is_down && was_down {
-                        prev_down.remove(&id_key);
-                        if let Some((sx, sy)) = active_holds.remove(&b.id) {
+                    }
+                    AndroidInputEvent::TouchUp { pointer_id, x, y } => {
+                        if active_scrcpy_pointer == Some(pointer_id) {
+                            let (sx, sy) = to_screen(x, y);
                             send_mouse_event(sx, sy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
+                            active_scrcpy_pointer = None;
+                            if Some(pointer_id) == dpad_id {
+                                last_wasd_screen_pos = None;
+                            }
                         }
                     }
                 }
             }
 
-            // 2. WASD Virtual Joystick
-            if cfg.profile.wasd.enabled {
-                let up = key_name_to_vk(&cfg.profile.wasd.key_up).map(is_vk_down).unwrap_or(false);
-                let dn = key_name_to_vk(&cfg.profile.wasd.key_down).map(is_vk_down).unwrap_or(false);
-                let lf = key_name_to_vk(&cfg.profile.wasd.key_left).map(is_vk_down).unwrap_or(false);
-                let rt = key_name_to_vk(&cfg.profile.wasd.key_right).map(is_vk_down).unwrap_or(false);
-
-                let mut dx = 0.0f32;
-                let mut dy = 0.0f32;
-                if up { dy -= 1.0; pressed_now.push(cfg.profile.wasd.key_up.clone()); }
-                if dn { dy += 1.0; pressed_now.push(cfg.profile.wasd.key_down.clone()); }
-                if lf { dx -= 1.0; pressed_now.push(cfg.profile.wasd.key_left.clone()); }
-                if rt { dx += 1.0; pressed_now.push(cfg.profile.wasd.key_right.clone()); }
-
-                if dx != 0.0 || dy != 0.0 {
-                    let len = (dx * dx + dy * dy).sqrt();
-                    dx /= len;
-                    dy /= len;
-                    let tx = cfg.profile.wasd.center_x + dx * cfg.profile.wasd.radius;
-                    let ty = cfg.profile.wasd.center_y + dy * cfg.profile.wasd.radius;
-                    let (sx, sy) = to_screen(tx, ty);
-
-                    if !wasd_active {
-                        let (cx, cy) = to_screen(cfg.profile.wasd.center_x, cfg.profile.wasd.center_y);
-                        if cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement {
-                            clip_guard.set_clip(Some((cx, cy, cx + 1, cy + 1)));
-                            unsafe {
-                                SetCursorPos(cx, cy);
-                            }
-                        }
-                        send_mouse_event(cx, cy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN);
-                        std::thread::sleep(Duration::from_millis(6));
-                        if cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement {
-                            clip_guard.set_clip(Some((sx, sy, sx + 1, sy + 1)));
-                            unsafe {
-                                SetCursorPos(sx, sy);
-                            }
-                        }
-                        send_mouse_event(sx, sy, MOUSEEVENTF_MOVE);
-                        wasd_active = true;
-                        last_wasd_pos = Some((sx, sy));
-                        dispatched_label = Some("WASD Stick Active".to_string());
-                    } else if last_wasd_pos != Some((sx, sy)) {
-                        if cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement {
-                            clip_guard.set_clip(Some((sx, sy, sx + 1, sy + 1)));
-                            unsafe {
-                                SetCursorPos(sx, sy);
-                            }
-                        }
-                        send_mouse_event(sx, sy, MOUSEEVENTF_MOVE);
-                        last_wasd_pos = Some((sx, sy));
-                    } else if cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement {
+            // Maintain cursor visibility hiding & grab protection while active
+            if cursor_grabbed {
+                if ignore_mouse && dpad_id.is_some() {
+                    if let Some((sx, sy)) = last_wasd_screen_pos {
+                        cursor_guard.apply(Some((sx, sy, sx + 1, sy + 1)), true);
                         let cur = get_cursor_pos();
                         if (cur.0 - sx).abs() > 1 || (cur.1 - sy).abs() > 1 {
                             unsafe {
@@ -884,66 +1084,24 @@ fn run_keymapper_loop(
                             send_mouse_event(sx, sy, MOUSEEVENTF_MOVE);
                         }
                     }
-                } else if wasd_active {
-                    let (sx, sy) = last_wasd_pos.unwrap_or_else(|| {
-                        to_screen(cfg.profile.wasd.center_x, cfg.profile.wasd.center_y)
-                    });
-                    send_mouse_event(sx, sy, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
-                    wasd_active = false;
-                    last_wasd_pos = None;
-                    if cursor_grabbed {
-                        let bounds = compute_clip_bounds((wx, wy, ww, wh), cfg.profile.cursor_grab.confine_padding_px);
-                        clip_guard.set_clip(Some(bounds));
-                    }
-                }
-            }
-
-            // 3. Free-Look Aim & Mouse Fire/ADS when Aim-Look is locked (ignored when Cursor Grab ignores mouse movement)
-            if aim_locked
-                && !wasd_active
-                && cfg.profile.aim_look.enabled
-                && !(cursor_grabbed && cfg.profile.cursor_grab.ignore_mouse_movement)
-            {
-                let (anchor_px, anchor_py) =
-                    to_screen(cfg.profile.aim_look.anchor_x, cfg.profile.aim_look.anchor_y);
-                let cur = get_cursor_pos();
-                if let Some((lx, ly)) = last_cursor {
-                    let mdx = ((cur.0 - lx) as f32 * cfg.profile.aim_look.sensitivity) as i32;
-                    let mdy = ((cur.1 - ly) as f32 * cfg.profile.aim_look.sensitivity) as i32;
-                    if mdx != 0 || mdy != 0 {
-                        let (ax, ay) = aim_drag_pos.unwrap_or((anchor_px, anchor_py));
-                        let nx = (ax + mdx).clamp(wx + 20, wx + ww - 20);
-                        let ny = (ay + mdy).clamp(wy + 20, wy + wh - 20);
-                        if aim_drag_pos.is_none() {
-                            send_mouse_event(anchor_px, anchor_py, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN);
-                        }
-                        send_mouse_event(nx, ny, MOUSEEVENTF_MOVE);
-                        aim_drag_pos = Some((nx, ny));
-                        // Re-center physical cursor smoothly if near edge
-                        if (nx <= wx + 30) || (nx >= wx + ww - 30) || (ny <= wy + 30) || (ny >= wy + wh - 30) {
-                            send_mouse_event(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
-                            send_mouse_event(anchor_px, anchor_py, MOUSEEVENTF_MOVE);
-                            aim_drag_pos = None;
-                            last_cursor = Some((anchor_px, anchor_py));
-                        } else {
-                            last_cursor = Some(get_cursor_pos());
-                        }
-                    }
                 } else {
-                    send_mouse_event(anchor_px, anchor_py, MOUSEEVENTF_MOVE);
-                    last_cursor = Some((anchor_px, anchor_py));
+                    let bounds = compute_clip_bounds((wx, wy, ww, wh), cfg.profile.cursor_grab.confine_padding_px);
+                    cursor_guard.apply(Some(bounds), true);
                 }
-            }
-
-            if let Ok(mut st) = state.lock() {
-                st.pressed_keys = pressed_now;
-                if let Some(lbl) = dispatched_label {
-                    st.last_action = lbl;
-                    st.events_dispatched += 1;
-                }
+            } else {
+                cursor_guard.apply(None, false);
             }
         } else {
-            // Persistent ADB Shell Backend
+            // Persistent ADB Shell Backend: direct Android `input motionevent` translation
+            if cursor_grabbed {
+                if let Some(rect) = target_window_rect {
+                    let bounds = compute_clip_bounds(rect, cfg.profile.cursor_grab.confine_padding_px);
+                    cursor_guard.apply(Some(bounds), true);
+                }
+            } else {
+                cursor_guard.apply(None, false);
+            }
+
             let pipe_ready = match (&adb_pipe, &cfg.target_serial) {
                 (Some(p), Some(serial)) => p.serial == *serial,
                 _ => false,
@@ -956,18 +1114,6 @@ fn run_keymapper_loop(
             }
 
             if let Some(pipe) = adb_pipe.as_mut() {
-                let (rw, rh) = if cfg.profile.landscape {
-                    (
-                        cfg.device_resolution.0.max(cfg.device_resolution.1),
-                        cfg.device_resolution.0.min(cfg.device_resolution.1),
-                    )
-                } else {
-                    (
-                        cfg.device_resolution.0.min(cfg.device_resolution.1),
-                        cfg.device_resolution.0.max(cfg.device_resolution.1),
-                    )
-                };
-
                 let to_dev = |nx: f32, ny: f32| -> (i32, i32) {
                     (
                         (nx.clamp(0.01, 0.99) * rw as f32) as i32,
@@ -975,81 +1121,39 @@ fn run_keymapper_loop(
                     )
                 };
 
-                let mut pressed_now = Vec::new();
-                let mut dispatched_label: Option<String> = None;
-
-                for b in &cfg.profile.bindings {
-                    if let Some(vk) = key_name_to_vk(&b.key) {
-                        let is_down = is_vk_down(vk);
-                        let id_key = format!("adb_{}", b.id);
-                        if is_down {
-                            pressed_now.push(b.key.clone());
+                for ev in &android_events {
+                    last_event_str = Some(ev.format_for_hud(rw, rh));
+                    let cmd = match *ev {
+                        AndroidInputEvent::TouchDown { x, y, .. } => {
+                            let (px, py) = to_dev(x, y);
+                            format!("input motionevent DOWN {px} {py}")
                         }
-                        let was_down = prev_down.contains(&id_key);
-                        if is_down && !was_down {
-                            prev_down.insert(id_key);
-                            let (dx, dy) = to_dev(b.x, b.y);
-                            let cmd = if b.hold_mode {
-                                format!("input motionevent DOWN {dx} {dy}")
-                            } else {
-                                format!("input tap {dx} {dy}")
-                            };
-                            let _ = pipe.send_line(&cmd);
-                            dispatched_label = Some(format!("ADB {} ({}) @ {dx},{dy}", b.label, b.key));
-                        } else if !is_down && was_down {
-                            prev_down.remove(&id_key);
-                            if b.hold_mode {
-                                let (dx, dy) = to_dev(b.x, b.y);
-                                let _ = pipe.send_line(&format!("input motionevent UP {dx} {dy}"));
-                            }
+                        AndroidInputEvent::TouchMove { x, y, .. } => {
+                            let (px, py) = to_dev(x, y);
+                            format!("input motionevent MOVE {px} {py}")
                         }
-                    }
-                }
-
-                if cfg.profile.wasd.enabled && last_adb_wasd_tick.elapsed() >= Duration::from_millis(32) {
-                    last_adb_wasd_tick = Instant::now();
-                    let up = key_name_to_vk(&cfg.profile.wasd.key_up).map(is_vk_down).unwrap_or(false);
-                    let dn = key_name_to_vk(&cfg.profile.wasd.key_down).map(is_vk_down).unwrap_or(false);
-                    let lf = key_name_to_vk(&cfg.profile.wasd.key_left).map(is_vk_down).unwrap_or(false);
-                    let rt = key_name_to_vk(&cfg.profile.wasd.key_right).map(is_vk_down).unwrap_or(false);
-
-                    let mut dx = 0.0f32;
-                    let mut dy = 0.0f32;
-                    if up { dy -= 1.0; pressed_now.push(cfg.profile.wasd.key_up.clone()); }
-                    if dn { dy += 1.0; pressed_now.push(cfg.profile.wasd.key_down.clone()); }
-                    if lf { dx -= 1.0; pressed_now.push(cfg.profile.wasd.key_left.clone()); }
-                    if rt { dx += 1.0; pressed_now.push(cfg.profile.wasd.key_right.clone()); }
-
-                    if dx != 0.0 || dy != 0.0 {
-                        let len = (dx * dx + dy * dy).sqrt();
-                        dx /= len;
-                        dy /= len;
-                        let tx = cfg.profile.wasd.center_x + dx * cfg.profile.wasd.radius;
-                        let ty = cfg.profile.wasd.center_y + dy * cfg.profile.wasd.radius;
-                        let (px, py) = to_dev(tx, ty);
-                        if !wasd_active {
-                            let (cx, cy) = to_dev(cfg.profile.wasd.center_x, cfg.profile.wasd.center_y);
-                            let _ = pipe.send_line(&format!("input motionevent DOWN {cx} {cy}"));
-                            let _ = pipe.send_line(&format!("input motionevent MOVE {px} {py}"));
-                            wasd_active = true;
-                            dispatched_label = Some("ADB WASD Stick Active".to_string());
-                        } else {
-                            let _ = pipe.send_line(&format!("input motionevent MOVE {px} {py}"));
+                        AndroidInputEvent::TouchUp { x, y, .. } => {
+                            let (px, py) = to_dev(x, y);
+                            format!("input motionevent UP {px} {py}")
                         }
-                    } else if wasd_active {
-                        let (cx, cy) = to_dev(cfg.profile.wasd.center_x, cfg.profile.wasd.center_y);
-                        let _ = pipe.send_line(&format!("input motionevent UP {cx} {cy}"));
-                        wasd_active = false;
-                    }
+                    };
+                    let _ = pipe.send_line(&cmd);
                 }
+            }
+        }
 
-                if let Ok(mut st) = state.lock() {
-                    st.pressed_keys = pressed_now;
-                    if let Some(lbl) = dispatched_label {
-                        st.last_action = lbl;
-                        st.events_dispatched += 1;
-                    }
-                }
+        if let Ok(mut st) = state.lock() {
+            st.armed = cfg.armed;
+            st.scrcpy_focused = scrcpy_rect.is_some();
+            st.backend = Some(cfg.backend);
+            st.aim_locked = aim_locked && !ignore_mouse;
+            st.cursor_grabbed = cursor_grabbed;
+            st.pressed_keys = pressed_now;
+            st.active_pointers = xtmapper.pool.active_summary();
+            if let Some(ev_str) = last_event_str {
+                st.last_android_event = ev_str.clone();
+                st.last_action = ev_str;
+                st.events_dispatched += android_events.len() as u64;
             }
         }
 
@@ -1074,10 +1178,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_grab_defaults_use_ctrl_and_ignore_mouse() {
+    fn cursor_grab_defaults_use_ctrl_hide_and_ignore_mouse() {
         let cfg = CursorGrabConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.toggle_key, "Ctrl");
+        assert!(cfg.hide_cursor);
         assert!(cfg.ignore_mouse_movement);
         assert_eq!(cfg.confine_padding_px, 4);
     }

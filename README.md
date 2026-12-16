@@ -51,11 +51,14 @@ Community & Support Discord: https://discord.gg/NVFeE5ygF2
 - **1-Click USB -> Wi-Fi & QR Code Wireless Pairing**:
   - Scan-to-pair QR code (`WIFI:T:ADB;S:...;P:...;;`) paired with local LAN **mDNS** (`_adb-tls-pairing._tcp.local.` & `_adb-tls-connect._tcp.local.`) for zero-internet wireless debugging pairing.
   - 1-click USB-to-Wi-Fi transition (`adb tcpip 5555` + auto IP detection) and manual pair-code/IP fallback.
-- **Built-in Runtime Manager**:
-  - Auto-checks official `Genymobile/scrcpy` releases (which bundle `scrcpy.exe`, `scrcpy-server`, and `adb.exe`), supports 1-click install/update or auto-install, and supports offline `.zip` runtime import.
-- **Gaming Keyboard & Mouse Mapper**:
-  - Interactive visual touch-layout canvas with draggable WASD virtual joystick, Mouse Free-Look camera anchor, and customizable tap/hold key & mouse bindings (`F8` global Arm/Disarm hotkey).
-  - **Cursor Grab & Lock (`Ctrl` toggle)**: Confines the OS cursor inside the active window (`ClipCursor`) and ignores mouse movements while active so physical mouse motion cannot conflict with WASD virtual joystick inputs (auto-releases on `Alt+Tab` or disarm).
+- **Built-in App Auto-Updater & Runtime Manager**:
+  - Automatically checks GitHub Releases (`hansrajlabsofficial/HL-MirrorDeck`) for new `HL-MirrorDeck.exe` versions with optional auto-install or 1-click **Update & Restart** (verifying PE executable signature before replacing and relaunching).
+  - Auto-checks official `Genymobile/scrcpy` releases (which bundle `scrcpy.exe`, `scrcpy-server`, and `adb.exe`), supports 1-click install/update with locked-DLL retry/move-aside safety, and supports offline `.zip` runtime import.
+- **Gaming Keyboard & Mouse Mapper (XtMapper Input Engine)**:
+  - Powered by an **XtMapper-inspired multi-pointer input engine** (`src/xtmapper.rs`) translating PC peripherals into ordered Android `MotionEvent` streams (`ACTION_DOWN`, `ACTION_MOVE`, `ACTION_UP`) with unique Pointer ID pooling (`0..9`), 8-way D-pad clamping + Walk modifier (`Shift`), continuous relative Mouse Aim with edge re-centering, and timed Swipe gesture interpolation.
+  - Interactive visual touch-layout canvas with draggable WASD virtual joystick, Mouse Free-Look camera anchor, swipe trajectories, and customizable tap/hold bindings (`F8` global Arm/Disarm hotkey).
+  - **Cursor Grab & Lock (`Ctrl` toggle)**: Completely hides the mouse cursor (`SetSystemCursor` transparent mask + `SPI_SETCURSORS` restore), confines it inside the active window (`ClipCursor`), and ignores mouse movements while active so physical mouse motion cannot distract or conflict with WASD virtual joystick inputs (auto-restores on `Alt+Tab` or disarm).
+  - **On-Screen Key Mapping Overlay (`F10` toggle)**: Renders a transparent, click-through, always-on-top HUD directly over the live Scrcpy game window with configurable opacity, action labels, active-key highlighting, focus-only visibility, and top status banner.
   - Supports **Scrcpy Window Injection** (ultra-low latency) and **Persistent ADB Shell** (`input motionevent`).
 - **Persistent System Tray Operation**:
   - Minimizes/closes cleanly to the Windows system tray while keeping ADB device monitoring, active Scrcpy streams, and Discord alerts active.

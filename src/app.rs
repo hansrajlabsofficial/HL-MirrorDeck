@@ -8,6 +8,8 @@ use crate::keymapper::{
     available_key_choices, cursor_grab_toggle_choices, load_profiles, save_profiles,
     InjectionBackend, KeyBinding, KeymapProfile, KeymapperEngine,
 };
+use crate::overlay::KeymapOverlayManager;
+use crate::xtmapper::SwipeBinding;
 use crate::qr_pair::{QrPairEvent, QrPairSession};
 use crate::runtime::{
     discover_binaries, download_and_install_release, fetch_latest_release, install_from_local_zip,
@@ -17,6 +19,10 @@ use crate::scrcpy::{ScrcpyManager, StreamMode};
 use crate::tray::{TrayAction, TrayManager};
 use crate::uninstaller::{
     is_registered_in_windows, launch_self_uninstall, register_windows_integration, UninstallOptions,
+};
+use crate::updater::{
+    apply_staged_update_and_restart, current_app_version, download_app_update,
+    fetch_latest_app_release, is_app_update_available, AppReleaseInfo, AppUpdateEvent,
 };
 use egui::{
     Align2, Color32, FontId, Frame, Margin, Pos2, RichText, Rounding, Sense, Stroke,
@@ -106,8 +112,19 @@ pub struct MirrorDeckApp {
     runtime_status: Option<(String, bool)>,
     local_zip_path: String,
 
+    // HL-MirrorDeck Self-Updater
+    app_update_tx: Sender<AppUpdateEvent>,
+    app_update_rx: Receiver<AppUpdateEvent>,
+    latest_app_release: Option<AppReleaseInfo>,
+    app_update_checking: bool,
+    app_update_installing: bool,
+    app_update_progress: f32,
+    app_update_stage: String,
+    app_update_status: Option<(String, bool)>,
+
     // Keymapper
     keymapper: KeymapperEngine,
+    overlay: KeymapOverlayManager,
     keymap_profiles: Vec<KeymapProfile>,
     selected_profile_idx: usize,
     keymap_backend: InjectionBackend,
@@ -227,6 +244,7 @@ impl MirrorDeckApp {
         });
 
         let (runtime_tx, runtime_rx) = mpsc::channel();
+        let (app_update_tx, app_update_rx) = mpsc::channel();
 
         // Auto-check runtime updates on startup if enabled
         let mut runtime_checking = false;
@@ -239,12 +257,32 @@ impl MirrorDeckApp {
             });
         }
 
+        // Auto-check HL-MirrorDeck app updates on startup if enabled
+        let mut app_update_checking = false;
+        if config.runtime.auto_check_app_updates {
+            app_update_checking = true;
+            let tx_app = app_update_tx.clone();
+            std::thread::spawn(move || {
+                let res = fetch_latest_app_release();
+                let _ = tx_app.send(AppUpdateEvent::CheckComplete(res));
+            });
+        }
+
         let keymap_profiles = load_profiles(&paths);
         let selected_profile_idx = keymap_profiles
             .iter()
             .position(|p| p.name == config.active_keymap_profile)
             .unwrap_or(0);
         let keymapper = KeymapperEngine::start();
+        let initial_profile = keymap_profiles
+            .get(selected_profile_idx)
+            .cloned()
+            .unwrap_or_default();
+        let overlay = KeymapOverlayManager::start(
+            config.overlay.clone(),
+            initial_profile,
+            keymapper.state.clone(),
+        );
 
         let allow_quit = Arc::new(AtomicBool::new(false));
         let main_hwnd = extract_win32_hwnd(cc);
@@ -297,7 +335,16 @@ impl MirrorDeckApp {
             runtime_stage: String::new(),
             runtime_status: None,
             local_zip_path: String::new(),
+            app_update_tx,
+            app_update_rx,
+            latest_app_release: None,
+            app_update_checking,
+            app_update_installing: false,
+            app_update_progress: 0.0,
+            app_update_stage: String::new(),
+            app_update_status: None,
             keymapper,
+            overlay,
             keymap_profiles,
             selected_profile_idx,
             keymap_backend: InjectionBackend::ScrcpyWindow,
@@ -369,11 +416,12 @@ impl MirrorDeckApp {
         self.keymapper.update_config(
             self.keymapper.is_armed(),
             self.keymap_backend,
-            profile,
+            profile.clone(),
             self.binaries.adb_path.clone(),
             self.selected_serial.clone(),
             res,
         );
+        self.overlay.update(self.config.overlay.clone(), profile);
     }
 
     fn launch_stream(&mut self, mode: StreamMode) {
@@ -463,12 +511,48 @@ impl MirrorDeckApp {
         self.runtime_progress = 0.02;
         self.runtime_stage = format!("Preparing {}...", release.asset_name);
         self.runtime_status = None;
+
+        // Pause background ADB device polling and stop active streams so adb.exe/DLLs aren't locked
+        self.scrcpy_mgr.stop_all();
+        if let Ok(mut slot) = self.adb_slot.lock() {
+            *slot = None;
+        }
+
         let paths = self.paths.clone();
         let existing_adb = self.binaries.adb_path.clone();
         let tx = self.runtime_tx.clone();
         std::thread::spawn(move || {
             let res = download_and_install_release(&paths, &release, existing_adb.as_deref(), &tx);
             let _ = tx.send(RuntimeEvent::InstallComplete(res));
+        });
+    }
+
+    fn trigger_app_update_check(&mut self) {
+        if self.app_update_checking || self.app_update_installing {
+            return;
+        }
+        self.app_update_checking = true;
+        self.app_update_status = None;
+        let tx = self.app_update_tx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_latest_app_release();
+            let _ = tx.send(AppUpdateEvent::CheckComplete(res));
+        });
+    }
+
+    fn trigger_app_update_install(&mut self, release: AppReleaseInfo) {
+        if self.app_update_installing {
+            return;
+        }
+        self.app_update_installing = true;
+        self.app_update_progress = 0.02;
+        self.app_update_stage = format!("Preparing {}...", release.tag_name);
+        self.app_update_status = None;
+        let paths = self.paths.clone();
+        let tx = self.app_update_tx.clone();
+        std::thread::spawn(move || {
+            let res = download_app_update(&paths, &release, &tx);
+            let _ = tx.send(AppUpdateEvent::ReadyToApply(res));
         });
     }
 
@@ -501,10 +585,15 @@ impl MirrorDeckApp {
             self.sync_keymapper_engine();
         }
 
-        // 2. Poll Scrcpy child processes
+        // 2. Poll Scrcpy child processes & sync F10 overlay hotkey state
         if self.last_background_poll.elapsed() >= Duration::from_millis(250) {
             self.last_background_poll = Instant::now();
             self.scrcpy_mgr.poll_sessions();
+            let ov_enabled = self.overlay.is_enabled();
+            if self.config.overlay.enabled != ov_enabled {
+                self.config.overlay.enabled = ov_enabled;
+                let _ = self.config.save(&self.paths);
+            }
         }
 
         // 3. Poll QR pairing events
@@ -590,7 +679,76 @@ impl MirrorDeckApp {
                             ));
                         }
                         Err(e) => {
+                            self.refresh_binaries_and_slot();
                             self.runtime_status = Some((format!("Install failed: {e}"), false));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Poll HL-MirrorDeck Self-Updater events
+        while let Ok(evt) = self.app_update_rx.try_recv() {
+            match evt {
+                AppUpdateEvent::CheckComplete(res) => {
+                    self.app_update_checking = false;
+                    match res {
+                        Ok(rel) => {
+                            let outdated = is_app_update_available(&rel.version);
+                            self.latest_app_release = Some(rel.clone());
+                            if outdated && self.config.runtime.auto_install_app_updates {
+                                self.trigger_app_update_install(rel);
+                            } else if outdated {
+                                self.app_update_status = Some((
+                                    format!("New HL-MirrorDeck {} available!", rel.tag_name),
+                                    true,
+                                ));
+                            } else {
+                                self.app_update_status = Some((
+                                    format!(
+                                        "HL-MirrorDeck v{} is up-to-date.",
+                                        current_app_version()
+                                    ),
+                                    true,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.app_update_status =
+                                Some((format!("App update check skipped/offline: {e}"), false));
+                        }
+                    }
+                }
+                AppUpdateEvent::Progress { stage, fraction } => {
+                    self.app_update_stage = stage;
+                    self.app_update_progress = fraction;
+                }
+                AppUpdateEvent::ReadyToApply(res) => {
+                    self.app_update_installing = false;
+                    match res {
+                        Ok(staged_exe) => {
+                            self.scrcpy_mgr.stop_all();
+                            if let Ok(mut slot) = self.adb_slot.lock() {
+                                *slot = None;
+                            }
+                            if let Some(adb) = &self.binaries.adb_path {
+                                let _ = adb::kill_server(adb);
+                            }
+                            match apply_staged_update_and_restart(&staged_exe) {
+                                Ok(()) => {
+                                    self.allow_quit.store(true, Ordering::Relaxed);
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                                Err(e) => {
+                                    self.refresh_binaries_and_slot();
+                                    self.app_update_status =
+                                        Some((format!("Failed applying update: {e}"), false));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.app_update_status =
+                                Some((format!("App update download failed: {e}"), false));
                         }
                     }
                 }
@@ -1583,11 +1741,20 @@ impl MirrorDeckApp {
                 pill_badge(
                     ui,
                     if km_state.cursor_grabbed {
-                        "Cursor GRABBED (Window Locked)"
+                        "Cursor HIDDEN & Locked"
                     } else {
-                        "Cursor Free"
+                        "Cursor Visible"
                     },
                     if km_state.cursor_grabbed { EMERALD } else { TEXT_MUTED },
+                );
+                pill_badge(
+                    ui,
+                    if self.config.overlay.enabled {
+                        "On-Screen Keymap ON (F10)"
+                    } else {
+                        "On-Screen Keymap OFF (F10)"
+                    },
+                    if self.config.overlay.enabled { EMERALD } else { TEXT_MUTED },
                 );
                 if armed {
                     let grab_btn_text = if km_state.cursor_grabbed {
@@ -1599,10 +1766,30 @@ impl MirrorDeckApp {
                         self.keymapper.set_cursor_grab(!self.keymapper.is_cursor_grabbed());
                     }
                 }
+                let ov_btn_text = if self.config.overlay.enabled {
+                    "Hide On-Screen Keys"
+                } else {
+                    "Show On-Screen Keys"
+                };
+                if ui.small_button(ov_btn_text).clicked() {
+                    self.config.overlay.enabled = !self.config.overlay.enabled;
+                    let _ = self.config.save(&self.paths);
+                    dirty = true;
+                }
+                let ptr_summary = if km_state.active_pointers.is_empty() {
+                    "None".to_string()
+                } else {
+                    km_state
+                        .active_pointers
+                        .iter()
+                        .map(|(id, tag)| format!("ptr{id}:{tag}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Events: {}  |  Last: {}",
-                        km_state.events_dispatched, km_state.last_action
+                        "Events: {}  |  XtMapper Pointers: [{}]  |  Android: {}",
+                        km_state.events_dispatched, ptr_summary, km_state.last_android_event
                     ))
                     .size(12.0)
                     .color(TEXT_MUTED),
@@ -1788,6 +1975,22 @@ impl MirrorDeckApp {
                             TEXT_MUTED,
                         );
                     }
+
+                    // Draw Timed Swipe Gestures
+                    for sw in &profile.swipes {
+                        let p0 = to_pos(sw.start_x, sw.start_y);
+                        let p1 = to_pos(sw.end_x, sw.end_y);
+                        painter.line_segment([p0, p1], Stroke::new(2.0_f32, AMBER));
+                        painter.circle_filled(p0, 6.0, AMBER);
+                        painter.circle_stroke(p1, 7.0, Stroke::new(1.5_f32, GOLD_PRIMARY));
+                        painter.text(
+                            Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5),
+                            Align2::CENTER_CENTER,
+                            format!("{} [{}]", sw.label, sw.key),
+                            FontId::proportional(9.5),
+                            AMBER,
+                        );
+                    }
                 });
 
                 // Right: Keymap Controls & Binding List
@@ -1797,9 +2000,25 @@ impl MirrorDeckApp {
 
                     dirty |= ui.checkbox(&mut profile.wasd.enabled, "Enable WASD Virtual Joystick").changed();
                     if profile.wasd.enabled {
-                        dirty |= ui
-                            .add(egui::Slider::new(&mut profile.wasd.radius, 0.04..=0.20).text("Stick Radius"))
-                            .changed();
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(egui::Slider::new(&mut profile.wasd.radius, 0.04..=0.20).text("Radius"))
+                                .changed();
+                            ui.label("Walk:");
+                            egui::ComboBox::from_id_salt("walk_mod_key")
+                                .selected_text(&profile.wasd.walk_modifier_key)
+                                .show_ui(ui, |ui| {
+                                    for k in ["Shift", "Alt", "Ctrl", "None"] {
+                                        if ui
+                                            .selectable_label(profile.wasd.walk_modifier_key == k, k)
+                                            .clicked()
+                                        {
+                                            profile.wasd.walk_modifier_key = k.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                        });
                     }
 
                     ui.add_space(4.0);
@@ -1861,10 +2080,57 @@ impl MirrorDeckApp {
                         });
                         dirty |= ui
                             .checkbox(
+                                &mut profile.cursor_grab.hide_cursor,
+                                "Hide mouse cursor completely when grabbed",
+                            )
+                            .changed();
+                        dirty |= ui
+                            .checkbox(
                                 &mut profile.cursor_grab.ignore_mouse_movement,
                                 "Ignore mouse movement when grabbed (prevent joystick conflict)",
                             )
                             .changed();
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("On-Screen Key Mapping Overlay").strong().color(GOLD_PRIMARY));
+                    let mut overlay_changed = false;
+                    overlay_changed |= ui
+                        .checkbox(
+                            &mut self.config.overlay.enabled,
+                            "Show key mapping visible on game screen (F10)",
+                        )
+                        .changed();
+                    if self.config.overlay.enabled {
+                        overlay_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.config.overlay.opacity, 0.15..=1.0)
+                                    .text("Overlay Opacity"),
+                            )
+                            .changed();
+                        ui.horizontal_wrapped(|ui| {
+                            overlay_changed |= ui
+                                .checkbox(&mut self.config.overlay.show_labels, "Action Labels")
+                                .changed();
+                            overlay_changed |= ui
+                                .checkbox(&mut self.config.overlay.highlight_active, "Highlight Pressed")
+                                .changed();
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            overlay_changed |= ui
+                                .checkbox(
+                                    &mut self.config.overlay.only_when_focused,
+                                    "Only when Scrcpy focused",
+                                )
+                                .changed();
+                            overlay_changed |= ui
+                                .checkbox(&mut self.config.overlay.show_hud_banner, "Top HUD Banner")
+                                .changed();
+                        });
+                    }
+                    if overlay_changed {
+                        let _ = self.config.save(&self.paths);
+                        dirty = true;
                     }
 
                     ui.separator();
@@ -1928,6 +2194,42 @@ impl MirrorDeckApp {
                         profile.bindings.retain(|b| b.id != rid);
                         dirty = true;
                     }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Timed Swipe Gestures").strong());
+                        if ui.small_button("+ Add Swipe").clicked() {
+                            let next_id = profile.swipes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                            profile.swipes.push(SwipeBinding {
+                                id: next_id,
+                                label: format!("Swipe {next_id}"),
+                                key: "V".to_string(),
+                                start_x: 0.65,
+                                start_y: 0.70,
+                                end_x: 0.65,
+                                end_y: 0.35,
+                                duration_ms: 140,
+                            });
+                            dirty = true;
+                        }
+                    });
+                    let mut remove_swipe = None;
+                    for sw in &mut profile.swipes {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&sw.key).strong().color(AMBER));
+                            ui.label(&sw.label);
+                            dirty |= ui
+                                .add(egui::DragValue::new(&mut sw.duration_ms).range(30..=800).suffix("ms"))
+                                .changed();
+                            if ui.small_button("X").clicked() {
+                                remove_swipe = Some(sw.id);
+                            }
+                        });
+                    }
+                    if let Some(sid) = remove_swipe {
+                        profile.swipes.retain(|s| s.id != sid);
+                        dirty = true;
+                    }
                 });
             });
         }
@@ -1941,10 +2243,105 @@ impl MirrorDeckApp {
     fn render_runtime_tab(&mut self, ui: &mut egui::Ui) {
         section_header(
             ui,
-            "Built-in Runtime Manager (Scrcpy & ADB)",
-            "Automatically detects updates and installs official Scrcpy + Android Platform Tools with one click.",
+            "App Auto-Updater & Runtime Manager",
+            "Automatically check/update HL-MirrorDeck.exe from GitHub Releases and manage Scrcpy + ADB binaries.",
         );
 
+        // Card 1: HL-MirrorDeck.exe Automatic Self-Updater
+        card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("HL-MirrorDeck Application Updater (GitHub Releases)")
+                    .strong()
+                    .color(GOLD_PRIMARY),
+            );
+            ui.add_space(6.0);
+            status_row(
+                ui,
+                "Installed App Version",
+                &format!("v{}", current_app_version()),
+                EMERALD,
+            );
+            if let Some(rel) = &self.latest_app_release {
+                let outdated = is_app_update_available(&rel.version);
+                status_row(
+                    ui,
+                    "Latest GitHub Release",
+                    &rel.tag_name,
+                    if outdated { GOLD_PRIMARY } else { EMERALD },
+                );
+            }
+
+            ui.add_space(6.0);
+            let mut app_cfg_changed = false;
+            app_cfg_changed |= ui
+                .checkbox(
+                    &mut self.config.runtime.auto_check_app_updates,
+                    "Auto-check for HL-MirrorDeck.exe updates on launch",
+                )
+                .changed();
+            app_cfg_changed |= ui
+                .checkbox(
+                    &mut self.config.runtime.auto_install_app_updates,
+                    "Automatically download, replace hl-mirrordeck.exe & restart when a new release ships",
+                )
+                .changed();
+            if app_cfg_changed {
+                let _ = self.config.save(&self.paths);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.app_update_checking && !self.app_update_installing,
+                        egui::Button::new("Check App Update"),
+                    )
+                    .clicked()
+                {
+                    self.trigger_app_update_check();
+                }
+
+                if let Some(rel) = self.latest_app_release.clone() {
+                    let outdated = is_app_update_available(&rel.version);
+                    let label = if outdated {
+                        format!("1-Click Update & Restart ({})", rel.tag_name)
+                    } else {
+                        format!("Reinstall {}", rel.tag_name)
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.app_update_installing,
+                            egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
+                                .fill(GOLD_PRIMARY),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_app_update_install(rel);
+                    }
+                }
+            });
+
+            if self.app_update_checking {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking GitHub Releases for HL-MirrorDeck...");
+                });
+            }
+            if self.app_update_installing {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&self.app_update_stage).color(GOLD_PRIMARY));
+                ui.add(egui::ProgressBar::new(self.app_update_progress).show_percentage());
+            }
+            if let Some((msg, ok)) = &self.app_update_status {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).color(if *ok { EMERALD } else { AMBER }).strong());
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Scrcpy & ADB Runtime Manager
         card_frame().show(ui, |ui| {
             ui.label(RichText::new("Installed Binary Status").strong().color(GOLD_PRIMARY));
             ui.add_space(8.0);
@@ -2074,6 +2471,10 @@ impl MirrorDeckApp {
                 );
                 if ui.button("Import Offline Zip").clicked() {
                     let p = PathBuf::from(self.local_zip_path.trim().trim_matches('"'));
+                    self.scrcpy_mgr.stop_all();
+                    if let Ok(mut slot) = self.adb_slot.lock() {
+                        *slot = None;
+                    }
                     match install_from_local_zip(&self.paths, &p, self.binaries.adb_path.as_deref())
                     {
                         Ok(bins) => {
@@ -2083,6 +2484,7 @@ impl MirrorDeckApp {
                                 Some(("Offline runtime imported successfully!".into(), true));
                         }
                         Err(e) => {
+                            self.refresh_binaries_and_slot();
                             self.runtime_status = Some((e, false));
                         }
                     }

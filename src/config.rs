@@ -268,6 +268,8 @@ impl Default for DiscordSettings {
 pub struct RuntimeSettings {
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    pub auto_check_app_updates: bool,
+    pub auto_install_app_updates: bool,
     pub installed_scrcpy_version: String,
     pub installed_adb_version: String,
     pub last_checked_iso: String,
@@ -278,6 +280,8 @@ impl Default for RuntimeSettings {
         Self {
             auto_check_updates: true,
             auto_install_updates: false,
+            auto_check_app_updates: true,
+            auto_install_app_updates: false,
             installed_scrcpy_version: String::new(),
             installed_adb_version: String::new(),
             last_checked_iso: String::new(),
@@ -303,6 +307,30 @@ impl Default for TraySettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlaySettings {
+    pub enabled: bool,
+    pub opacity: f32,
+    pub show_labels: bool,
+    pub highlight_active: bool,
+    pub only_when_focused: bool,
+    pub show_hud_banner: bool,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opacity: 0.80,
+            show_labels: true,
+            highlight_active: true,
+            only_when_focused: false,
+            show_hud_banner: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct BundledWebhooks {
     #[serde(default)]
@@ -320,6 +348,7 @@ pub struct AppConfig {
     pub discord: DiscordSettings,
     pub runtime: RuntimeSettings,
     pub tray: TraySettings,
+    pub overlay: OverlaySettings,
     pub active_keymap_profile: String,
 }
 
@@ -332,6 +361,7 @@ impl Default for AppConfig {
             discord: DiscordSettings::default(),
             runtime: RuntimeSettings::default(),
             tray: TraySettings::default(),
+            overlay: OverlaySettings::default(),
             active_keymap_profile: "FPS / Battle Royale".to_string(),
         }
     }

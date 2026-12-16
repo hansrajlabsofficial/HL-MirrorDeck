@@ -388,8 +388,12 @@ fn stop_adb_for_update(existing_adb: Option<&Path>, runtime_dir: &Path) {
     }
     #[cfg(windows)]
     {
-        // Give adb.exe a moment to release file handles cleanly
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Terminate any lingering adb.exe / scrcpy.exe processes locking AdbWinUsbApi.dll
+        let _ = hidden_command("taskkill")
+            .args(["/F", "/T", "/IM", "adb.exe", "/IM", "scrcpy.exe"])
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(450));
     }
 }
 
@@ -397,6 +401,14 @@ fn extract_runtime_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("Cannot open zip archive: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+
+    let staging_dir = dest_dir
+        .parent()
+        .unwrap_or(dest_dir)
+        .join("runtime_staging");
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed creating staging directory: {e}"))?;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -421,17 +433,102 @@ fn extract_runtime_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
         if rel_path.as_os_str().is_empty() {
             continue;
         }
-        let target = dest_dir.join(&rel_path);
-        if let Some(parent) = target.parent() {
+        let staged_file = staging_dir.join(&rel_path);
+        if let Some(parent) = staged_file.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
         }
-        let mut outfile = File::create(&target)
-            .map_err(|e| format!("Failed writing {}: {e}", target.display()))?;
+        let mut outfile = File::create(&staged_file)
+            .map_err(|e| format!("Failed writing {}: {e}", staged_file.display()))?;
         io::copy(&mut entry, &mut outfile)
-            .map_err(|e| format!("Failed extracting {}: {e}", target.display()))?;
+            .map_err(|e| format!("Failed extracting {}: {e}", staged_file.display()))?;
+    }
+
+    let copy_res = copy_dir_with_retry(&staging_dir, dest_dir);
+    let _ = fs::remove_dir_all(&staging_dir);
+    copy_res
+}
+
+fn copy_dir_with_retry(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", dst_dir.display()))?;
+
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("Failed reading staging dir {}: {e}", src_dir.display()))?;
+
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_with_retry(&src_path, &dst_path)?;
+        } else {
+            install_file_with_retry(&src_path, &dst_path)?;
+        }
     }
     Ok(())
+}
+
+fn install_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                // If an existing DLL is identical and locked by an external process, keep it safely
+                if dst
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("dll"))
+                    .unwrap_or(false)
+                    && files_identical(src, dst)
+                {
+                    return Ok(());
+                }
+                last_err = Some(e);
+                #[cfg(windows)]
+                {
+                    if attempt == 0 {
+                        let _ = hidden_command("taskkill")
+                            .args(["/F", "/T", "/IM", "adb.exe", "/IM", "scrcpy.exe"])
+                            .output();
+                    }
+                    // On Windows, locked DLLs/EXEs can still be renamed aside before writing the new file.
+                    if dst.exists() {
+                        let backup = PathBuf::from(format!("{}.old", dst.display()));
+                        let _ = fs::remove_file(&backup);
+                        if fs::rename(dst, &backup).is_ok() {
+                            if fs::copy(src, dst).is_ok() {
+                                let _ = fs::remove_file(&backup);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let _ = attempt;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+    }
+    Err(format!(
+        "Failed writing {}: {}",
+        dst.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (fs::read(a), fs::read(b)) {
+        (Ok(ba), Ok(bb)) => ba == bb,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

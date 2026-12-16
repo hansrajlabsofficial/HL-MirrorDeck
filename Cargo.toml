@@ -1,6 +1,6 @@
 [package]
 name = "hl-mirrordeck"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 authors = ["Hansraj Labs <https://github.com/hansrajlabsofficial/HL-MirrorDeck>"]
 description = "High-performance Rust desktop controller for Scrcpy & ADB featuring low-latency mirroring, audio forwarding, camera streaming, QR wireless pairing, gaming keymapper, tray persistence, and Discord telemetry."
