@@ -184,7 +184,16 @@ impl MirrorDeckApp {
         if !binaries.adb_version.is_empty() {
             config.runtime.installed_adb_version = binaries.adb_version.clone();
         }
+        let open_welcome_links = config.consume_first_launch_welcome(start_uninstall);
         let _ = config.save(&paths);
+
+        if open_welcome_links {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                open_external_url(DISCORD_INVITE_URL);
+                open_external_url(GITHUB_REPO_URL);
+            });
+        }
 
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
@@ -999,6 +1008,18 @@ impl eframe::App for MirrorDeckApp {
                             .size(10.0)
                             .color(GOLD_PRIMARY),
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.hyperlink_to(
+                            RichText::new("Discord").size(11.0).color(GOLD_PRIMARY),
+                            DISCORD_INVITE_URL,
+                        );
+                        ui.label(RichText::new("|").size(11.0).color(TEXT_MUTED));
+                        ui.hyperlink_to(
+                            RichText::new("GitHub Repo").size(11.0).color(GOLD_PRIMARY),
+                            GITHUB_REPO_URL,
+                        );
+                    });
                 });
 
                 ui.add_space(14.0);
@@ -2821,6 +2842,10 @@ impl MirrorDeckApp {
                         RichText::new("Join Discord Server").color(GOLD_PRIMARY),
                         DISCORD_INVITE_URL,
                     );
+                    ui.hyperlink_to(
+                        RichText::new("GitHub Repo").color(GOLD_PRIMARY),
+                        GITHUB_REPO_URL,
+                    );
                 });
 
                 if fb_source == WebhookSource::Unconfigured {
@@ -3077,6 +3102,18 @@ impl MirrorDeckApp {
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(
+                        RichText::new("Join Discord Community").size(11.5).color(GOLD_PRIMARY),
+                        DISCORD_INVITE_URL,
+                    );
+                    ui.label(RichText::new("•").color(TEXT_MUTED));
+                    ui.hyperlink_to(
+                        RichText::new("HL-MirrorDeck GitHub Repo").size(11.5).color(GOLD_PRIMARY),
+                        GITHUB_REPO_URL,
+                    );
+                });
             });
         });
     }
@@ -3159,6 +3196,33 @@ impl MirrorDeckApp {
                     }
                 });
             });
+    }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 

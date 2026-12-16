@@ -356,6 +356,7 @@ pub struct AppConfig {
     pub tray: TraySettings,
     pub overlay: OverlaySettings,
     pub active_keymap_profile: String,
+    pub first_launch_links_opened: bool,
 }
 
 impl Default for AppConfig {
@@ -369,6 +370,7 @@ impl Default for AppConfig {
             tray: TraySettings::default(),
             overlay: OverlaySettings::default(),
             active_keymap_profile: "FPS / Battle Royale".to_string(),
+            first_launch_links_opened: false,
         }
     }
 }
@@ -445,12 +447,33 @@ impl AppConfig {
         }
         (None, WebhookSource::Unconfigured)
     }
+
+    /// Marks first launch complete and returns true only on the initial launch.
+    pub fn consume_first_launch_welcome(&mut self, is_uninstall_mode: bool) -> bool {
+        if is_uninstall_mode || self.first_launch_links_opened {
+            return false;
+        }
+        self.first_launch_links_opened = true;
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::discord::is_valid_discord_webhook_url;
+
+    #[test]
+    fn first_launch_welcome_fires_only_once_and_skips_uninstall() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.consume_first_launch_welcome(true));
+        assert!(!cfg.first_launch_links_opened);
+
+        assert!(cfg.consume_first_launch_welcome(false));
+        assert!(cfg.first_launch_links_opened);
+
+        assert!(!cfg.consume_first_launch_welcome(false));
+    }
 
     #[test]
     fn custom_webhook_takes_precedence() {
