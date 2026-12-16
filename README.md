@@ -33,6 +33,10 @@ Community & Support Discord: https://discord.gg/NVFeE5ygF2
 
 **HL-MirrorDeck** is a high-performance, memory-safe native Rust desktop application for controlling **Scrcpy** and **ADB** binaries with low-latency Android screen mirroring, audio forwarding, and camera streaming over **USB** and **local Wi-Fi** — completely **without requiring an internet connection**.
 
+> **Status (`v1.0.3`)**
+> - **Full Mobile Control**: Screen mirroring (USB & Wi-Fi), Audio forwarding, Device Volume Control, Camera streaming, QR wireless pairing, Runtime & App auto-updates, System Tray, and Discord telemetry/stream logs are **fully working**.
+> - **Gaming Keymapper**: Currently **experimental / in progress** (some games & key-mapping edge cases are not yet working reliably — **fixes coming soon**).
+
 ## Interface Previews
 
 | Devices & Mirror Deck | Built-in Runtime Manager |

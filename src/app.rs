@@ -1,4 +1,4 @@
-use crate::adb::{self, AdbDevice, AdbMonitorEvent};
+use crate::adb::{self, AdbDevice, AdbMonitorEvent, VolumeKey, VolumeState};
 use crate::config::{
     AppConfig, AppPaths, AudioCodec, AudioSource, CameraFacing, VideoCodec, WebhookSource,
     DISCORD_INVITE_URL, GITHUB_REPO_URL,
@@ -15,7 +15,7 @@ use crate::runtime::{
     discover_binaries, download_and_install_release, fetch_latest_release, install_from_local_zip,
     is_newer_version, ReleaseInfo, RuntimeBinaries, RuntimeEvent,
 };
-use crate::scrcpy::{ScrcpyManager, StreamMode};
+use crate::scrcpy::{close_orphaned_mirrordeck_scrcpy_windows, ScrcpyManager, StreamMode};
 use crate::tray::{TrayAction, TrayManager};
 use crate::uninstaller::{
     is_registered_in_windows, launch_self_uninstall, register_windows_integration, UninstallOptions,
@@ -95,6 +95,15 @@ pub struct MirrorDeckApp {
     // Scrcpy sessions
     scrcpy_mgr: ScrcpyManager,
     selected_log_session: Option<u64>,
+
+    // Device Volume Control
+    volume_tx: Sender<Result<VolumeState, String>>,
+    volume_rx: Receiver<Result<VolumeState, String>>,
+    volume_stream: u32,
+    volume_current: u32,
+    volume_max: u32,
+    volume_busy: bool,
+    volume_synced_serial: Option<String>,
 
     // QR Pairing
     qr_session: Option<QrPairSession>,
@@ -245,6 +254,7 @@ impl MirrorDeckApp {
 
         let (runtime_tx, runtime_rx) = mpsc::channel();
         let (app_update_tx, app_update_rx) = mpsc::channel();
+        let (volume_tx, volume_rx) = mpsc::channel();
 
         // Auto-check runtime updates on startup if enabled
         let mut runtime_checking = false;
@@ -323,6 +333,13 @@ impl MirrorDeckApp {
             adb_action_status: None,
             scrcpy_mgr: ScrcpyManager::default(),
             selected_log_session: None,
+            volume_tx,
+            volume_rx,
+            volume_stream: 3,
+            volume_current: 10,
+            volume_max: 15,
+            volume_busy: false,
+            volume_synced_serial: None,
             qr_session: None,
             qr_status: "Click 'Generate QR Code' to start offline local Wi-Fi pairing.".to_string(),
             qr_logs: VecDeque::new(),
@@ -415,6 +432,7 @@ impl MirrorDeckApp {
             .unwrap_or((1080, 2400));
         self.keymapper.update_config(
             self.keymapper.is_armed(),
+            self.config.overlay.auto_hide_portrait,
             self.keymap_backend,
             profile.clone(),
             self.binaries.adb_path.clone(),
@@ -556,6 +574,58 @@ impl MirrorDeckApp {
         });
     }
 
+    fn refresh_device_volume(&mut self) {
+        let Some(adb) = self.binaries.adb_path.clone() else {
+            return;
+        };
+        let Some(dev) = self.selected_device().filter(|d| d.is_online()) else {
+            return;
+        };
+        let serial = dev.serial.clone();
+        let stream = self.volume_stream;
+        let tx = self.volume_tx.clone();
+        self.volume_busy = true;
+        std::thread::spawn(move || {
+            let res = adb::get_device_volume(&adb, &serial, stream);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn apply_device_volume(&mut self, level: u32) {
+        let Some(adb) = self.binaries.adb_path.clone() else {
+            return;
+        };
+        let Some(dev) = self.selected_device().filter(|d| d.is_online()) else {
+            return;
+        };
+        let serial = dev.serial.clone();
+        let stream = self.volume_stream;
+        let tx = self.volume_tx.clone();
+        self.volume_busy = true;
+        std::thread::spawn(move || {
+            let res = adb::set_device_volume(&adb, &serial, stream, level);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn trigger_volume_key(&mut self, key: VolumeKey) {
+        let Some(adb) = self.binaries.adb_path.clone() else {
+            return;
+        };
+        let Some(dev) = self.selected_device().filter(|d| d.is_online()) else {
+            return;
+        };
+        let serial = dev.serial.clone();
+        let stream = self.volume_stream;
+        let tx = self.volume_tx.clone();
+        self.volume_busy = true;
+        std::thread::spawn(move || {
+            let res = adb::send_volume_key(&adb, &serial, key)
+                .and_then(|_| adb::get_device_volume(&adb, &serial, stream));
+            let _ = tx.send(res);
+        });
+    }
+
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         // 1. Poll ADB device snapshots
         while let Ok(devs) = self.adb_snapshot_rx.try_recv() {
@@ -583,9 +653,30 @@ impl MirrorDeckApp {
                 }
             }
             self.sync_keymapper_engine();
+            let online_sel = self
+                .selected_device()
+                .filter(|d| d.is_online())
+                .map(|d| d.serial.clone());
+            if online_sel != self.volume_synced_serial {
+                self.volume_synced_serial = online_sel.clone();
+                if online_sel.is_some() {
+                    self.refresh_device_volume();
+                }
+            }
         }
 
-        // 2. Poll Scrcpy child processes & sync F10 overlay hotkey state
+        // Poll async volume updates
+        while let Ok(res) = self.volume_rx.try_recv() {
+            self.volume_busy = false;
+            if let Ok(state) = res {
+                if state.stream == self.volume_stream {
+                    self.volume_current = state.current;
+                    self.volume_max = state.max.max(1);
+                }
+            }
+        }
+
+        // 2. Poll Scrcpy child processes, forward stream logs to Discord & sync F10 overlay hotkey
         if self.last_background_poll.elapsed() >= Duration::from_millis(250) {
             self.last_background_poll = Instant::now();
             self.scrcpy_mgr.poll_sessions();
@@ -593,6 +684,18 @@ impl MirrorDeckApp {
             if self.config.overlay.enabled != ov_enabled {
                 self.config.overlay.enabled = ov_enabled;
                 let _ = self.config.save(&self.paths);
+            }
+        }
+        let stream_events = self.scrcpy_mgr.drain_events();
+        if !stream_events.is_empty() && self.config.discord.auto_stream_logs {
+            if let Some(url) = self.config.resolve_alerts_webhook().0 {
+                for ev in stream_events {
+                    discord::send_stream_log_async(
+                        url.clone(),
+                        ev,
+                        self.discord_tx.clone(),
+                    );
+                }
             }
         }
 
@@ -808,7 +911,9 @@ impl MirrorDeckApp {
                 }
                 TrayAction::Quit => {
                     self.allow_quit.store(true, Ordering::Relaxed);
+                    self.keymapper.set_armed(false);
                     self.scrcpy_mgr.stop_all();
+                    close_orphaned_mirrordeck_scrcpy_windows();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -821,7 +926,9 @@ impl MirrorDeckApp {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.hidden_in_tray = true;
             } else {
+                self.keymapper.set_armed(false);
                 self.scrcpy_mgr.stop_all();
+                close_orphaned_mirrordeck_scrcpy_windows();
             }
         }
         if self.config.tray.minimize_to_tray
@@ -844,6 +951,12 @@ impl MirrorDeckApp {
 }
 
 impl eframe::App for MirrorDeckApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.keymapper.set_armed(false);
+        self.scrcpy_mgr.stop_all();
+        close_orphaned_mirrordeck_scrcpy_windows();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
@@ -1330,16 +1443,69 @@ impl MirrorDeckApp {
                     .add(egui::Slider::new(&mut a.buffer_ms, 10..=200).text("Audio Buffer (ms)"))
                     .changed();
 
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Tip: 'Audio Forward' streams pure low-latency Android audio without video.")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-
                 if changed {
                     let _ = self.config.save(&self.paths);
                 }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Device Volume Control").strong().color(GOLD_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Sync").clicked() {
+                            self.refresh_device_volume();
+                        }
+                    });
+                });
+
+                let has_online_dev = self.selected_device().map(|d| d.is_online()).unwrap_or(false);
+                ui.add_enabled_ui(has_online_dev, |ui| {
+                    let stream_label = match self.volume_stream {
+                        2 => "Ring",
+                        4 => "Alarm",
+                        5 => "Notify",
+                        _ => "Media",
+                    };
+                    let mut stream_changed = false;
+                    egui::ComboBox::from_id_salt("vol_stream_select")
+                        .selected_text(stream_label)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in [(3, "Media"), (2, "Ring"), (4, "Alarm"), (5, "Notify")] {
+                                if ui.selectable_value(&mut self.volume_stream, id, name).changed() {
+                                    stream_changed = true;
+                                }
+                            }
+                        });
+                    if stream_changed {
+                        self.refresh_device_volume();
+                    }
+
+                    let max_v = self.volume_max.max(1);
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.volume_current, 0..=max_v)
+                            .text(format!("/ {max_v}")),
+                    );
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        let target_v = self.volume_current;
+                        self.apply_device_volume(target_v);
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui.button("Vol -").clicked() {
+                            self.trigger_volume_key(VolumeKey::Down);
+                        }
+                        if ui.button("Mute").clicked() {
+                            self.trigger_volume_key(VolumeKey::Mute);
+                        }
+                        if ui.button("Vol +").clicked() {
+                            self.trigger_volume_key(VolumeKey::Up);
+                        }
+                        if self.volume_busy {
+                            ui.spinner();
+                        }
+                    });
+                });
             });
 
             // Col 2: Camera Streaming Settings
@@ -1638,6 +1804,14 @@ impl MirrorDeckApp {
             "Gaming Keyboard & Mouse Keymapper",
             "Play Android FPS/MOBA games with WASD virtual joystick, mouse free-look camera, and draggable touch nodes. Press F8 anytime to Arm/Disarm.",
         );
+        card_frame_colored(AMBER).show(ui, |ui| {
+            ui.label(
+                RichText::new("Status: Experimental — Full mobile mirroring & control work; Gaming Keymapper fixes are coming soon.")
+                    .color(AMBER)
+                    .strong(),
+            );
+        });
+        ui.add_space(8.0);
 
         let km_state = self.keymapper.snapshot_state();
         let mut armed = km_state.armed;
@@ -2110,6 +2284,20 @@ impl MirrorDeckApp {
                             .changed();
                         ui.horizontal_wrapped(|ui| {
                             overlay_changed |= ui
+                                .checkbox(
+                                    &mut self.config.overlay.only_when_armed,
+                                    "Only when Armed (F8)",
+                                )
+                                .changed();
+                            overlay_changed |= ui
+                                .checkbox(
+                                    &mut self.config.overlay.auto_hide_portrait,
+                                    "Auto-hide on Portrait (Home Screen)",
+                                )
+                                .changed();
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            overlay_changed |= ui
                                 .checkbox(&mut self.config.overlay.show_labels, "Action Labels")
                                 .changed();
                             overlay_changed |= ui
@@ -2237,6 +2425,27 @@ impl MirrorDeckApp {
         if dirty {
             let _ = save_profiles(&self.paths, &self.keymap_profiles);
             self.sync_keymapper_engine();
+            let online_sel = self
+                .selected_device()
+                .filter(|d| d.is_online())
+                .map(|d| d.serial.clone());
+            if online_sel != self.volume_synced_serial {
+                self.volume_synced_serial = online_sel.clone();
+                if online_sel.is_some() {
+                    self.refresh_device_volume();
+                }
+            }
+        }
+
+        // Poll async volume updates
+        while let Ok(res) = self.volume_rx.try_recv() {
+            self.volume_busy = false;
+            if let Ok(state) = res {
+                if state.stream == self.volume_stream {
+                    self.volume_current = state.current;
+                    self.volume_max = state.max.max(1);
+                }
+            }
         }
     }
 
@@ -2636,6 +2845,15 @@ impl MirrorDeckApp {
                 {
                     let _ = self.config.save(&self.paths);
                     self.sync_alert_relay();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.discord.auto_stream_logs,
+                        "Auto-send Active Streams & Process Console logs to Discord",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save(&self.paths);
                 }
 
                 let (_, alert_src) = self.config.resolve_alerts_webhook();

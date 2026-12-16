@@ -259,6 +259,7 @@ pub struct KeymapperRuntimeState {
 #[derive(Debug, Clone)]
 pub struct KeymapperSharedConfig {
     pub armed: bool,
+    pub auto_hide_portrait: bool,
     pub backend: InjectionBackend,
     pub profile: KeymapProfile,
     pub adb_path: Option<PathBuf>,
@@ -270,6 +271,7 @@ impl Default for KeymapperSharedConfig {
     fn default() -> Self {
         Self {
             armed: false,
+            auto_hide_portrait: true,
             backend: InjectionBackend::ScrcpyWindow,
             profile: KeymapProfile::fps_preset(),
             adb_path: None,
@@ -327,6 +329,7 @@ impl KeymapperEngine {
     pub fn update_config(
         &self,
         armed: bool,
+        auto_hide_portrait: bool,
         backend: InjectionBackend,
         profile: KeymapProfile,
         adb_path: Option<PathBuf>,
@@ -335,6 +338,7 @@ impl KeymapperEngine {
     ) {
         if let Ok(mut cfg) = self.shared.lock() {
             cfg.armed = armed;
+            cfg.auto_hide_portrait = auto_hide_portrait;
             cfg.backend = backend;
             cfg.profile = profile;
             cfg.adb_path = adb_path;
@@ -884,6 +888,31 @@ fn run_keymapper_loop(
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
+        }
+
+        // In Portrait mode (e.g. Android Home Screen / non-game apps) with a Landscape game profile,
+        // automatically pause keymap injection and keep normal mouse cursor visible.
+        if let Some((_, _, ww, wh)) = scrcpy_rect {
+            if cfg.auto_hide_portrait && cfg.profile.landscape && ww < wh {
+                let _ = xtmapper.reset();
+                active_scrcpy_pointer = None;
+                last_wasd_screen_pos = None;
+                aim_locked = false;
+                if cursor_grab_requested.swap(false, Ordering::Relaxed) {
+                    cursor_grabbed = false;
+                }
+                cursor_guard.apply(None, false);
+                if let Ok(mut st) = state.lock() {
+                    st.armed = cfg.armed;
+                    st.scrcpy_focused = true;
+                    st.cursor_grabbed = false;
+                    st.aim_locked = false;
+                    st.active_pointers.clear();
+                    st.last_action = "Portrait screen — normal mouse active".to_string();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
         }
 
         // Build PC Peripheral Snapshot -> XtMapperCore

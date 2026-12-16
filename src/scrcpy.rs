@@ -37,11 +37,46 @@ pub struct ScrcpySession {
     pub logs: Arc<Mutex<VecDeque<String>>>,
 }
 
+#[derive(Debug, Clone)]
+pub enum StreamLifecycleKind {
+    Started,
+    Stopped,
+    Exited(Option<i32>),
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamLifecycleEvent {
+    pub id: u64,
+    pub serial: String,
+    pub device_name: String,
+    pub mode_label: &'static str,
+    pub kind: StreamLifecycleKind,
+    pub duration_secs: u64,
+    pub detail: String,
+}
+
 #[derive(Default)]
 pub struct ScrcpyManager {
     next_id: u64,
     pub sessions: Vec<ScrcpySession>,
     pub global_logs: VecDeque<String>,
+    pending_events: Vec<StreamLifecycleEvent>,
+    #[cfg(windows)]
+    job_handle: Option<isize>,
+}
+
+impl Drop for ScrcpyManager {
+    fn drop(&mut self) {
+        self.stop_all();
+        #[cfg(windows)]
+        if let Some(raw) = self.job_handle.take() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(
+                    raw as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+        }
+    }
 }
 
 impl ScrcpyManager {
@@ -53,31 +88,63 @@ impl ScrcpyManager {
         self.global_logs.push_back(format!("[{now}] {}", msg.into()));
     }
 
+    pub fn drain_events(&mut self) -> Vec<StreamLifecycleEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn collect_log_tail(logs: &Arc<Mutex<VecDeque<String>>>, max_lines: usize) -> String {
+        let Ok(guard) = logs.lock() else {
+            return String::new();
+        };
+        let len = guard.len();
+        let skip = len.saturating_sub(max_lines);
+        guard.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n")
+    }
+
     pub fn poll_sessions(&mut self) {
         let mut finished = Vec::new();
         self.sessions.retain_mut(|sess| match sess.child.try_wait() {
             Ok(Some(status)) => {
                 finished.push((
                     sess.id,
+                    sess.serial.clone(),
                     sess.device_name.clone(),
                     sess.mode.label(),
                     status.code(),
+                    sess.started_at.elapsed().as_secs(),
+                    Self::collect_log_tail(&sess.logs, 12),
                 ));
                 false
             }
             Ok(None) => true,
-            Err(e) => {
-                finished.push((sess.id, sess.device_name.clone(), sess.mode.label(), None));
-                let _ = e;
+            Err(_) => {
+                finished.push((
+                    sess.id,
+                    sess.serial.clone(),
+                    sess.device_name.clone(),
+                    sess.mode.label(),
+                    None,
+                    sess.started_at.elapsed().as_secs(),
+                    Self::collect_log_tail(&sess.logs, 12),
+                ));
                 false
             }
         });
 
-        for (id, name, mode, code) in finished {
+        for (id, serial, name, mode, code, duration_secs, detail) in finished {
             self.push_log(format!(
                 "Session #{id} ({mode} on {name}) exited (code: {:?}).",
                 code
             ));
+            self.pending_events.push(StreamLifecycleEvent {
+                id,
+                serial,
+                device_name: name,
+                mode_label: mode,
+                kind: StreamLifecycleKind::Exited(code),
+                duration_secs,
+                detail,
+            });
         }
     }
 
@@ -107,6 +174,9 @@ impl ScrcpyManager {
             .spawn()
             .map_err(|e| format!("Failed to start scrcpy: {e}"))?;
 
+        #[cfg(windows)]
+        self.assign_child_to_kill_job(&child);
+
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(200)));
         if let Some(stdout) = child.stdout.take() {
             spawn_log_reader(stdout, logs.clone(), "OUT");
@@ -116,6 +186,15 @@ impl ScrcpyManager {
         }
 
         self.push_log(format!("Started #{id}: {cmd_preview}"));
+        self.pending_events.push(StreamLifecycleEvent {
+            id,
+            serial: serial.to_string(),
+            device_name: device_name.to_string(),
+            mode_label: mode.label(),
+            kind: StreamLifecycleKind::Started,
+            duration_secs: 0,
+            detail: cmd_preview,
+        });
         self.sessions.push(ScrcpySession {
             id,
             serial: serial.to_string(),
@@ -135,12 +214,23 @@ impl ScrcpyManager {
             let mut sess = self.sessions.remove(pos);
             let _ = sess.child.kill();
             let _ = sess.child.wait();
+            let duration_secs = sess.started_at.elapsed().as_secs();
+            let detail = Self::collect_log_tail(&sess.logs, 8);
             self.push_log(format!(
                 "Stopped session #{} ({} on {}).",
                 sess.id,
                 sess.mode.label(),
                 sess.device_name
             ));
+            self.pending_events.push(StreamLifecycleEvent {
+                id: sess.id,
+                serial: sess.serial,
+                device_name: sess.device_name,
+                mode_label: sess.mode.label(),
+                kind: StreamLifecycleKind::Stopped,
+                duration_secs,
+                detail,
+            });
         }
     }
 
@@ -149,9 +239,89 @@ impl ScrcpyManager {
         for mut sess in self.sessions.drain(..) {
             let _ = sess.child.kill();
             let _ = sess.child.wait();
+            let duration_secs = sess.started_at.elapsed().as_secs();
+            let detail = Self::collect_log_tail(&sess.logs, 8);
+            self.pending_events.push(StreamLifecycleEvent {
+                id: sess.id,
+                serial: sess.serial,
+                device_name: sess.device_name,
+                mode_label: sess.mode.label(),
+                kind: StreamLifecycleKind::Stopped,
+                duration_secs,
+                detail,
+            });
         }
         if count > 0 {
             self.push_log(format!("Stopped all {count} active Scrcpy stream(s)."));
+        }
+    }
+
+    #[cfg(windows)]
+    fn assign_child_to_kill_job(&mut self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        unsafe {
+            if self.job_handle.is_none() {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if !job.is_null() {
+                    let mut info = std::mem::zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    );
+                    self.job_handle = Some(job as isize);
+                }
+            }
+            if let Some(raw_job) = self.job_handle {
+                let proc_handle = child.as_raw_handle() as HANDLE;
+                AssignProcessToJobObject(raw_job as HANDLE, proc_handle);
+            }
+        }
+    }
+}
+
+/// Closes any lingering `"HL-MirrorDeck | "` Scrcpy mirror windows on full launcher exit.
+pub fn close_orphaned_mirrordeck_scrcpy_windows() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
+
+        unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> i32 {
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title.starts_with("HL-MirrorDeck |") {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid != 0 && pid != std::process::id() {
+                        let proc = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                        if !proc.is_null() {
+                            TerminateProcess(proc, 0);
+                            CloseHandle(proc);
+                        }
+                    }
+                }
+            }
+            1
+        }
+
+        unsafe {
+            EnumWindows(Some(cb), 0);
         }
     }
 }

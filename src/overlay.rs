@@ -80,6 +80,29 @@ pub fn opacity_to_alpha_byte(opacity: f32) -> u8 {
     (opacity.clamp(0.15, 1.0) * 255.0).round() as u8
 }
 
+/// Determines whether the on-screen keymap overlay should currently be visible.
+pub fn should_show_overlay(
+    opts: &OverlaySettings,
+    prof: &KeymapProfile,
+    rt: &KeymapperRuntimeState,
+    rect: (i32, i32, i32, i32),
+    is_foreground: bool,
+) -> bool {
+    if !opts.enabled {
+        return false;
+    }
+    if opts.only_when_armed && !rt.armed {
+        return false;
+    }
+    if opts.auto_hide_portrait && prof.landscape && rect.2 < rect.3 {
+        return false;
+    }
+    if opts.only_when_focused && !is_foreground {
+        return false;
+    }
+    true
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -106,12 +129,13 @@ mod win_impl {
     }
 
     struct ScrcpyWindowTarget {
+        hwnd: HWND,
         rect: (i32, i32, i32, i32),
         is_foreground: bool,
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-        if IsWindowVisible(hwnd) == 0 {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
         }
         let mut buf = [0u16; 256];
@@ -159,6 +183,7 @@ mod win_impl {
         // Prefer the foreground Scrcpy window if multiple exist
         if out.is_none() || is_fg {
             *out = Some(ScrcpyWindowTarget {
+                hwnd,
                 rect: (tl.x, tl.y, w, h),
                 is_foreground: is_fg,
             });
@@ -507,7 +532,6 @@ mod win_impl {
 
             let ex_style = WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
-                | WS_EX_TOPMOST
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE;
 
@@ -570,13 +594,12 @@ mod win_impl {
                     None
                 };
 
-                let should_show = match &target {
-                    Some(t) => opts.enabled && (!opts.only_when_focused || t.is_foreground),
-                    None => false,
-                };
+                let show_target = target.filter(|t| {
+                    should_show_overlay(&opts, &prof, &rt, t.rect, t.is_foreground)
+                });
 
-                if should_show {
-                    let rect = target.unwrap().rect;
+                if let Some(t) = show_target {
+                    let rect = t.rect;
                     let alpha = opacity_to_alpha_byte(opts.opacity);
                     if alpha != last_alpha {
                         SetLayeredWindowAttributes(
@@ -588,11 +611,16 @@ mod win_impl {
                         last_alpha = alpha;
                     }
 
+                    // Anchor overlay directly above scrcpy_hwnd in Z-order so any window
+                    // placed on top of Scrcpy (e.g. browser/chat) naturally covers the overlay too.
+                    let (insert_after, already_above) =
+                        compute_overlay_insert_after(t.hwnd, hwnd);
+
                     let mut needs_repaint = false;
-                    if !visible || last_rect != Some(rect) {
+                    if !visible || last_rect != Some(rect) || !already_above {
                         SetWindowPos(
                             hwnd,
-                            HWND_TOPMOST,
+                            insert_after,
                             rect.0,
                             rect.1,
                             rect.2,
@@ -639,6 +667,40 @@ mod win_impl {
             drop(Box::from_raw(paint_ptr));
         }
     }
+
+    unsafe fn compute_overlay_insert_after(
+        scrcpy_hwnd: HWND,
+        overlay_hwnd: HWND,
+    ) -> (HWND, bool) {
+        let first_prev = GetWindow(scrcpy_hwnd, GW_HWNDPREV);
+        let already_above = first_prev == overlay_hwnd;
+
+        let mut prev = first_prev;
+        while !prev.is_null() && prev == overlay_hwnd {
+            prev = GetWindow(prev, GW_HWNDPREV);
+        }
+
+        let scrcpy_topmost =
+            (GetWindowLongW(scrcpy_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as i32) != 0;
+
+        let insert_after = if prev.is_null() {
+            if scrcpy_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            }
+        } else {
+            let prev_topmost =
+                (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST as i32) != 0;
+            if !scrcpy_topmost && prev_topmost {
+                HWND_TOP
+            } else {
+                prev
+            }
+        };
+
+        (insert_after, already_above)
+    }
 }
 
 #[cfg(windows)]
@@ -658,12 +720,31 @@ fn run_overlay_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::opacity_to_alpha_byte;
+    use super::{opacity_to_alpha_byte, should_show_overlay};
+    use crate::config::OverlaySettings;
+    use crate::keymapper::{KeymapProfile, KeymapperRuntimeState};
 
     #[test]
     fn opacity_maps_to_valid_alpha_byte() {
         assert_eq!(opacity_to_alpha_byte(1.0), 255);
         assert_eq!(opacity_to_alpha_byte(0.0), 38); // clamped to 0.15 -> 38
         assert_eq!(opacity_to_alpha_byte(0.5), 128);
+    }
+
+    #[test]
+    fn overlay_hides_when_disarmed_or_in_portrait_home_screen() {
+        let opts = OverlaySettings::default();
+        let prof = KeymapProfile::fps_preset(); // landscape = true
+        let mut rt = KeymapperRuntimeState::default();
+
+        // Disarmed -> hidden even in landscape
+        assert!(!should_show_overlay(&opts, &prof, &rt, (0, 0, 1280, 720), true));
+
+        // Armed + Portrait (Home screen) -> hidden automatically
+        rt.armed = true;
+        assert!(!should_show_overlay(&opts, &prof, &rt, (0, 0, 480, 960), true));
+
+        // Armed + Landscape (In-game) -> visible
+        assert!(should_show_overlay(&opts, &prof, &rt, (0, 0, 1280, 720), false));
     }
 }

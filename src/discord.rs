@@ -1,4 +1,5 @@
 use crate::adb::AdbDevice;
+use crate::scrcpy::{StreamLifecycleEvent, StreamLifecycleKind};
 use serde::Serialize;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -259,5 +260,98 @@ pub fn send_test_webhook_async(webhook_url: String, channel_label: String, tx: S
         let res = post_webhook_json(&webhook_url, &payload)
             .map(|_| format!("{channel_label} webhook verified!"));
         let _ = tx.send(DiscordEvent::TestSent(res));
+    });
+}
+
+pub fn send_stream_log_async(
+    webhook_url: String,
+    event: StreamLifecycleEvent,
+    tx: Sender<DiscordEvent>,
+) {
+    std::thread::spawn(move || {
+        let (title, color, status_text) = match event.kind {
+            StreamLifecycleKind::Started => (
+                format!("Stream #{} Started — {}", event.id, event.mode_label),
+                0x3498DB,
+                "Running".to_string(),
+            ),
+            StreamLifecycleKind::Stopped => (
+                format!("Stream #{} Stopped — {}", event.id, event.mode_label),
+                0xF39C12,
+                format!("Stopped by user after {}s", event.duration_secs),
+            ),
+            StreamLifecycleKind::Exited(Some(0)) => (
+                format!("Stream #{} Ended — {}", event.id, event.mode_label),
+                0x2ECC71,
+                format!("Exited cleanly (code 0) after {}s", event.duration_secs),
+            ),
+            StreamLifecycleKind::Exited(code) => (
+                format!("Stream #{} Exited Error — {}", event.id, event.mode_label),
+                0xE74C3C,
+                format!("Exited (code: {:?}) after {}s", code, event.duration_secs),
+            ),
+        };
+
+        let mut fields = vec![
+            EmbedField {
+                name: "Device",
+                value: event.device_name.clone(),
+                inline: true,
+            },
+            EmbedField {
+                name: "Serial",
+                value: format!("`{}`", event.serial),
+                inline: true,
+            },
+            EmbedField {
+                name: "Status",
+                value: status_text.clone(),
+                inline: true,
+            },
+        ];
+
+        let mut desc = String::new();
+        let trimmed_detail = event.detail.trim();
+        if !trimmed_detail.is_empty() {
+            let clipped: String = trimmed_detail.chars().take(1500).collect();
+            let label = match event.kind {
+                StreamLifecycleKind::Started => "Launch Command",
+                _ => "Process Console Tail",
+            };
+            fields.push(EmbedField {
+                name: label,
+                value: format!("```text\n{clipped}\n```"),
+                inline: false,
+            });
+        } else {
+            desc = format!("{} session #{} on {}", event.mode_label, event.id, event.device_name);
+        }
+
+        let payload = WebhookPayload {
+            username: "HL-MirrorDeck Stream Monitor",
+            embeds: vec![WebhookEmbed {
+                title,
+                description: desc,
+                color,
+                fields,
+                footer: EmbedFooter {
+                    text: "HL-MirrorDeck Active Streams & Process Console",
+                },
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            }],
+        };
+
+        let res = post_webhook_json(&webhook_url, &payload);
+        let summary = match &res {
+            Ok(_) => format!(
+                "Stream log sent to Discord: #{} {} ({status_text})",
+                event.id, event.mode_label
+            ),
+            Err(e) => format!("Stream log failed for #{}: {e}", event.id),
+        };
+        let _ = tx.send(DiscordEvent::AlertLogged {
+            summary,
+            ok: res.is_ok(),
+        });
     });
 }

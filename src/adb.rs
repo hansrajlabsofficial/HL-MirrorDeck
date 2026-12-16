@@ -303,6 +303,140 @@ fn is_ipv4(s: &str) -> bool {
     s.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeKey {
+    Up,
+    Down,
+    Mute,
+}
+
+impl VolumeKey {
+    fn keycode(self) -> &'static str {
+        match self {
+            Self::Up => "24",
+            Self::Down => "25",
+            Self::Mute => "164",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeState {
+    pub stream: u32,
+    pub current: u32,
+    pub max: u32,
+}
+
+pub fn parse_media_session_volume(output: &str, stream: u32) -> Option<VolumeState> {
+    // Matches Android `cmd media_session volume --stream 3 --get` output:
+    // e.g., "volume is 10 in range [0..15]"
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(after_is) = lower.split("volume is ").nth(1) {
+            let current = after_is
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())?;
+            if let Some(range_part) = lower.split('[').nth(1) {
+                if let Some(inner) = range_part.split(']').next() {
+                    if let Some(max_str) = inner.split("..").nth(1) {
+                        if let Ok(max) = max_str.trim().parse::<u32>() {
+                            return Some(VolumeState {
+                                stream,
+                                current: current.min(max),
+                                max: max.max(1),
+                            });
+                        }
+                    }
+                }
+            }
+            return Some(VolumeState {
+                stream,
+                current,
+                max: 15,
+            });
+        }
+    }
+    None
+}
+
+pub fn get_device_volume(adb_path: &Path, serial: &str, stream: u32) -> Result<VolumeState, String> {
+    let stream_str = stream.to_string();
+    let out = hidden_command(adb_path)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "media_session",
+            "volume",
+            "--show",
+            "--stream",
+            &stream_str,
+            "--get",
+        ])
+        .output()
+        .map_err(|e| format!("Failed querying volume: {e}"))?;
+
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_media_session_volume(&text, stream)
+        .ok_or_else(|| "Volume state unavailable on this Android version.".to_string())
+}
+
+pub fn set_device_volume(
+    adb_path: &Path,
+    serial: &str,
+    stream: u32,
+    level: u32,
+) -> Result<VolumeState, String> {
+    let stream_str = stream.to_string();
+    let level_str = level.to_string();
+    let out = hidden_command(adb_path)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "media_session",
+            "volume",
+            "--stream",
+            &stream_str,
+            "--set",
+            &level_str,
+        ])
+        .output()
+        .map_err(|e| format!("Failed setting volume: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "adb volume set failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    get_device_volume(adb_path, serial, stream).or(Ok(VolumeState {
+        stream,
+        current: level,
+        max: 15,
+    }))
+}
+
+pub fn send_volume_key(adb_path: &Path, serial: &str, key: VolumeKey) -> Result<(), String> {
+    let out = hidden_command(adb_path)
+        .args(["-s", serial, "shell", "input", "keyevent", key.keycode()])
+        .output()
+        .map_err(|e| format!("Failed sending volume keyevent: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 /// Spawns a background ADB device watcher thread.
 /// Emits snapshot updates plus Connect/Disconnect lifecycle events for UI and Discord alerts.
 pub fn spawn_device_monitor(
@@ -405,13 +539,22 @@ pub fn spawn_device_monitor(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wm_size;
+    use super::{parse_media_session_volume, parse_wm_size};
 
     #[test]
     fn parses_physical_and_override_wm_size() {
         let raw = "Physical size: 1080x2400\nOverride size: 720x1600\n";
         assert_eq!(parse_wm_size(raw), Some((720, 1600)));
         assert_eq!(parse_wm_size("Physical size: 1440x3120\n"), Some((1440, 3120)));
+    }
+
+    #[test]
+    fn parses_android_media_session_volume() {
+        let raw = "[V] volume is 11 in range [0..15]\n";
+        let state = parse_media_session_volume(raw, 3).expect("expected parsed volume");
+        assert_eq!(state.stream, 3);
+        assert_eq!(state.current, 11);
+        assert_eq!(state.max, 15);
     }
 }
 

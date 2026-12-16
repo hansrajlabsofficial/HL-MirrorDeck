@@ -1,6 +1,6 @@
 [package]
 name = "hl-mirrordeck"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["Hansraj Labs <https://github.com/hansrajlabsofficial/HL-MirrorDeck>"]
 description = "High-performance Rust desktop controller for Scrcpy & ADB featuring low-latency mirroring, audio forwarding, camera streaming, QR wireless pairing, gaming keymapper, tray persistence, and Discord telemetry."
@@ -31,6 +31,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
 ] }
 winreg = "0.52"
 

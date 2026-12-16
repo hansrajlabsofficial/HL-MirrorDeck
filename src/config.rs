@@ -247,6 +247,7 @@ pub struct DiscordSettings {
     pub feedback_webhook_override: String,
     pub alerts_webhook_override: String,
     pub auto_device_alerts: bool,
+    pub auto_stream_logs: bool,
     pub include_system_diagnostics: bool,
     pub default_reporter_name: String,
 }
@@ -257,6 +258,7 @@ impl Default for DiscordSettings {
             feedback_webhook_override: String::new(),
             alerts_webhook_override: String::new(),
             auto_device_alerts: true,
+            auto_stream_logs: true,
             include_system_diagnostics: true,
             default_reporter_name: String::new(),
         }
@@ -301,7 +303,7 @@ impl Default for TraySettings {
     fn default() -> Self {
         Self {
             minimize_to_tray: true,
-            close_to_tray: true,
+            close_to_tray: false,
             start_minimized: false,
         }
     }
@@ -311,6 +313,8 @@ impl Default for TraySettings {
 #[serde(default)]
 pub struct OverlaySettings {
     pub enabled: bool,
+    pub only_when_armed: bool,
+    pub auto_hide_portrait: bool,
     pub opacity: f32,
     pub show_labels: bool,
     pub highlight_active: bool,
@@ -322,6 +326,8 @@ impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            only_when_armed: true,
+            auto_hide_portrait: true,
             opacity: 0.80,
             show_labels: true,
             highlight_active: true,
