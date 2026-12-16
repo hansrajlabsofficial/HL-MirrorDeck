@@ -35,18 +35,22 @@ Community & Support Discord: https://discord.gg/NVFeE5ygF2
 
 ## Interface Previews
 
-| Dashboard & Live Screen Mirroring | Gaming Keymapper & Cursor Lock |
+| Devices & Mirror Deck | Built-in Runtime Manager |
 | :---: | :---: |
-| ![HL-MirrorDeck Dashboard & Live Mirror](assets/mockups/dashboard-mirror.jpg) | ![HL-MirrorDeck Gaming Keymapper Overlay](assets/mockups/keymapper-overlay.jpg) |
+| ![HL-MirrorDeck Devices & Mirror](assets/previews/devices-mirror.jpg) | ![HL-MirrorDeck Runtime Manager](assets/previews/runtime-manager.jpg) |
 
-| QR Wireless Pairing, Runtime Manager & Discord Telemetry |
-| :---: |
-| ![HL-MirrorDeck QR Wireless Pairing & Telemetry](assets/mockups/wireless-qr-telemetry.jpg) |
+| Gaming Keymapper & XtMapper Canvas | Live Gaming Deck & On-Screen Overlay |
+| :---: | :---: |
+| ![HL-MirrorDeck Gaming Keymapper](assets/previews/gaming-keymapper.png) | ![HL-MirrorDeck Gaming Deck Live](assets/previews/gaming-deck-live.jpg) |
+
+| Portrait Home Mirror (Auto-Hidden Keybinds) | App Mirroring (Social & Media) |
+| :---: | :---: |
+| <img src="assets/previews/screen-mirror-home.jpg" alt="Portrait Home Screen Mirror" width="260" /> | <img src="assets/previews/screen-mirror-apps.jpg" alt="App Mirroring Preview" width="260" /> |
 
 ## Features
 
 - **Low-Latency Screen Mirroring (USB & Wi-Fi)**: Configurable H.264 / H.265 / AV1 codec, bitrate, FPS cap, resolution scaling, display buffer, stay-awake, screen-off mirroring, always-on-top, borderless/fullscreen, and USB OTG HID mode.
-- **Audio Forwarding**: Dedicated audio-only streaming (`--no-video`) or synchronized audio with `output`, `playback` (Android 13+), and `mic` sources via Opus, AAC, FLAC, or RAW PCM.
+- **Audio Forwarding & Volume Control**: Dedicated audio-only streaming (`--no-video`) or synchronized audio with `output`, `playback` (Android 13+), and `mic` sources via Opus, AAC, FLAC, or RAW PCM, plus real-time Android **Volume Control** (`Media`, `Ring`, `Alarm`, `Notify` slider, `Vol -`, `Mute`, `Vol +`, and `Sync`).
 - **Camera Streaming**: Stream rear, front, or external Android cameras (`--video-source=camera`) with configurable resolution, FPS, high-speed mode, and optional audio feed.
 - **1-Click USB -> Wi-Fi & QR Code Wireless Pairing**:
   - Scan-to-pair QR code (`WIFI:T:ADB;S:...;P:...;;`) paired with local LAN **mDNS** (`_adb-tls-pairing._tcp.local.` & `_adb-tls-connect._tcp.local.`) for zero-internet wireless debugging pairing.
@@ -58,7 +62,7 @@ Community & Support Discord: https://discord.gg/NVFeE5ygF2
   - Powered by an **XtMapper-inspired multi-pointer input engine** (`src/xtmapper.rs`) translating PC peripherals into ordered Android `MotionEvent` streams (`ACTION_DOWN`, `ACTION_MOVE`, `ACTION_UP`) with unique Pointer ID pooling (`0..9`), 8-way D-pad clamping + Walk modifier (`Shift`), continuous relative Mouse Aim with edge re-centering, and timed Swipe gesture interpolation.
   - Interactive visual touch-layout canvas with draggable WASD virtual joystick, Mouse Free-Look camera anchor, swipe trajectories, and customizable tap/hold bindings (`F8` global Arm/Disarm hotkey).
   - **Cursor Grab & Lock (`Ctrl` toggle)**: Completely hides the mouse cursor (`SetSystemCursor` transparent mask + `SPI_SETCURSORS` restore), confines it inside the active window (`ClipCursor`), and ignores mouse movements while active so physical mouse motion cannot distract or conflict with WASD virtual joystick inputs (auto-restores on `Alt+Tab` or disarm).
-  - **On-Screen Key Mapping Overlay (`F10` toggle)**: Renders a transparent, click-through, always-on-top HUD directly over the live Scrcpy game window with configurable opacity, action labels, active-key highlighting, focus-only visibility, and top status banner.
+  - **On-Screen Key Mapping Overlay (`F10` toggle)**: Renders a transparent, click-through HUD anchored strictly above the Scrcpy window in Z-order (so other windows placed on top cover it cleanly) and automatically hides when disarmed or on Portrait Home Screens so only the normal mouse is active outside games.
   - Supports **Scrcpy Window Injection** (ultra-low latency) and **Persistent ADB Shell** (`input motionevent`).
 - **Persistent System Tray Operation**:
   - Minimizes/closes cleanly to the Windows system tray while keeping ADB device monitoring, active Scrcpy streams, and Discord alerts active.
