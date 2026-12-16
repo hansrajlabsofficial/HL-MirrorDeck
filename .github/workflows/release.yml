@@ -26,12 +26,14 @@ jobs:
         run: cargo build --release
       - name: Stage HL-MirrorDeck.exe
         shell: pwsh
-        run: Copy-Item "target\release\hl-mirrordeck.exe" "target\release\HL-MirrorDeck.exe" -Force
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "target\release\hl-mirrordeck.exe" "dist\HL-MirrorDeck.exe" -Force
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: HL-MirrorDeck-windows-x64
-          path: target/release/HL-MirrorDeck.exe
+          path: dist/HL-MirrorDeck.exe
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -39,6 +41,6 @@ jobs:
           name: HL-MirrorDeck ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            target/release/HL-MirrorDeck.exe
+            dist/HL-MirrorDeck.exe
             scripts/install.ps1
             scripts/uninstall.ps1
