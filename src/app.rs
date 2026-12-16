@@ -24,6 +24,7 @@ use egui::{
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -131,7 +132,7 @@ pub struct MirrorDeckApp {
     // System Tray & Lifecycle
     tray: Option<TrayManager>,
     tray_error: Option<String>,
-    allow_quit: bool,
+    allow_quit: Arc<AtomicBool>,
     hidden_in_tray: bool,
     last_background_poll: Instant,
 
@@ -245,7 +246,13 @@ impl MirrorDeckApp {
             .unwrap_or(0);
         let keymapper = KeymapperEngine::start();
 
-        let (tray, tray_error) = match TrayManager::new(cc.egui_ctx.clone()) {
+        let allow_quit = Arc::new(AtomicBool::new(false));
+        let main_hwnd = extract_win32_hwnd(cc);
+        let (tray, tray_error) = match TrayManager::new(
+            cc.egui_ctx.clone(),
+            main_hwnd,
+            allow_quit.clone(),
+        ) {
             Ok(t) => (Some(t), None),
             Err(e) => (None, Some(e)),
         };
@@ -311,7 +318,7 @@ impl MirrorDeckApp {
             webhook_test_result: None,
             tray,
             tray_error,
-            allow_quit: false,
+            allow_quit,
             hidden_in_tray: start_minimized,
             last_background_poll: Instant::now(),
             windows_registered: is_registered_in_windows(),
@@ -642,7 +649,7 @@ impl MirrorDeckApp {
                     self.scrcpy_mgr.stop_all();
                 }
                 TrayAction::Quit => {
-                    self.allow_quit = true;
+                    self.allow_quit.store(true, Ordering::Relaxed);
                     self.scrcpy_mgr.stop_all();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -650,7 +657,7 @@ impl MirrorDeckApp {
         }
 
         // 7. Handle Minimize-to-Tray & Close-to-Tray
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit.load(Ordering::Relaxed) {
             if self.config.tray.close_to_tray && self.tray.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -770,7 +777,7 @@ impl eframe::App for MirrorDeckApp {
                         )
                         .clicked()
                     {
-                        self.allow_quit = true;
+                        self.allow_quit.store(true, Ordering::Relaxed);
                         self.scrcpy_mgr.stop_all();
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
@@ -2502,7 +2509,7 @@ impl MirrorDeckApp {
                             },
                         ) {
                             Ok(()) => {
-                                self.allow_quit = true;
+                                self.allow_quit.store(true, Ordering::Relaxed);
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                             Err(e) => {
@@ -2517,6 +2524,20 @@ impl MirrorDeckApp {
                 });
             });
     }
+}
+
+fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return Some(win32.hwnd.get());
+            }
+        }
+    }
+    let _ = cc;
+    None
 }
 
 fn webhook_source_label(src: &WebhookSource) -> &'static str {
