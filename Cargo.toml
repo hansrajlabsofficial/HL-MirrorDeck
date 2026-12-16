@@ -2,7 +2,7 @@
 name = "hl-mirrordeck"
 version = "1.0.3"
 edition = "2021"
-authors = ["Hansraj Labs <https://github.com/hansrajlabsofficial/HL-MirrorDeck>"]
+authors = ["VAGHELA HANSRAJ SINH (HL-Hansraj-Labs) <https://github.com/hansrajlabsofficial/HL-MirrorDeck>"]
 description = "High-performance Rust desktop controller for Scrcpy & ADB featuring low-latency mirroring, audio forwarding, camera streaming, QR wireless pairing, gaming keymapper, tray persistence, and Discord telemetry."
 license = "GPL-3.0-only"
 repository = "https://github.com/hansrajlabsofficial/HL-MirrorDeck"

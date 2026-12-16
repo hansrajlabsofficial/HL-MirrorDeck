@@ -994,6 +994,11 @@ impl eframe::App for MirrorDeckApp {
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
+                    ui.label(
+                        RichText::new("Developed by HL-Hansraj-Labs")
+                            .size(10.0)
+                            .color(GOLD_PRIMARY),
+                    );
                 });
 
                 ui.add_space(14.0);
@@ -3061,6 +3066,17 @@ impl MirrorDeckApp {
                     self.hidden_in_tray = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("About & Ownership").strong().color(GOLD_PRIMARY));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Owner: VAGHELA HANSRAJ SINH  © 2026 | Developed by HL-Hansraj-Labs | All Rights Reserved.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
             });
         });
     }

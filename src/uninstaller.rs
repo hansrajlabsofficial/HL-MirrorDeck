@@ -37,7 +37,7 @@ pub fn register_windows_integration() -> Result<String, String> {
 
         let _ = key.set_value("DisplayName", &"HL-MirrorDeck");
         let _ = key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"));
-        let _ = key.set_value("Publisher", &"Hansraj Labs");
+        let _ = key.set_value("Publisher", &"HL-Hansraj-Labs");
         let _ = key.set_value("DisplayIcon", &exe_str);
         let _ = key.set_value("URLInfoAbout", &"https://github.com/hansrajlabsofficial/HL-MirrorDeck");
         let _ = key.set_value("UninstallString", &format!("\"{exe_str}\" --uninstall"));

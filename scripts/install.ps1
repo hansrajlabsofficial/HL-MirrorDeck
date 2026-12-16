@@ -27,7 +27,7 @@ $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HL-MirrorD
 New-Item -Path $RegPath -Force | Out-Null
 Set-ItemProperty -Path $RegPath -Name "DisplayName" -Value "HL-MirrorDeck"
 Set-ItemProperty -Path $RegPath -Name "DisplayVersion" -Value "1.0.3"
-Set-ItemProperty -Path $RegPath -Name "Publisher" -Value "Hansraj Labs"
+Set-ItemProperty -Path $RegPath -Name "Publisher" -Value "HL-Hansraj-Labs"
 Set-ItemProperty -Path $RegPath -Name "DisplayIcon" -Value $ExeDest
 Set-ItemProperty -Path $RegPath -Name "UninstallString" -Value "`"$ExeDest`" --uninstall"
 Set-ItemProperty -Path $RegPath -Name "NoModify" -Value 1 -Type DWord

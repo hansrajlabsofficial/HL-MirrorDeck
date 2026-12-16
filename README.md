@@ -124,6 +124,10 @@ Give this repository a ⭐ Star on GitHub:
 
 👉 **https://github.com/hansrajlabsofficial/HL-MirrorDeck**
 
-## License
+## License & Ownership
 
 Licensed under the GNU General Public License v3.0 ([LICENSE](LICENSE)).
+
+---
+
+**Owner:** `VAGHELA HANSRAJ SINH` © 2026 | Developed by **HL-Hansraj-Labs** | All Rights Reserved.
