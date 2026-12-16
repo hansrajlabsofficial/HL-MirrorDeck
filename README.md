@@ -80,6 +80,14 @@ Or configure/override webhooks directly in **Settings & Uninstall** inside the a
   - Uninstall from **Windows Settings -> Installed Apps**, OR
   - Run `powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1`.
 
+## ⭐ Support This Repository
+
+Give this repository a ⭐ Star on GitHub:
+
+[![GitHub Repo stars](https://img.shields.io/github/stars/hansrajlabsofficial/HL-MirrorDeck?style=for-the-badge&logo=github&color=F4C430)](https://github.com/hansrajlabsofficial/HL-MirrorDeck)
+
+👉 **https://github.com/hansrajlabsofficial/HL-MirrorDeck**
+
 ## License
 
 Licensed under the GNU General Public License v3.0 ([LICENSE](LICENSE)).
